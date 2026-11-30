@@ -540,6 +540,7 @@ class _DesktopAssistantCardState extends State<_DesktopAssistantCard> {
   bool _hover = false;
   @override
   Widget build(BuildContext context) {
+    final promptPreview = widget.item.systemPromptPreview;
     final cs = Theme.of(context).colorScheme;
     final isDark = Theme.of(context).brightness == Brightness.dark;
     final baseBg = context.appColors.surfaceCard;
@@ -631,11 +632,11 @@ class _DesktopAssistantCardState extends State<_DesktopAssistantCard> {
                       ),
                       const SizedBox(height: 6),
                       Text(
-                        (widget.item.systemPrompt.trim().isEmpty
+                        (promptPreview.isEmpty
                             ? AppLocalizations.of(
                                 context,
                               )!.assistantSettingsNoPromptPlaceholder
-                            : widget.item.systemPrompt),
+                            : promptPreview),
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
                         style: TextStyle(
@@ -666,46 +667,13 @@ class _AssistantAvatarDesktop extends StatelessWidget {
     final cs = Theme.of(context).colorScheme;
     final av = (item.avatar ?? '').trim();
     if (av.isNotEmpty) {
-      if (av.startsWith('http')) {
-        return FutureBuilder<String?>(
-          future: AvatarCache.getPath(av),
-          builder: (ctx, snap) {
-            final p = snap.data;
-            if (p != null && File(p).existsSync()) {
-              return ClipOval(
-                child: Image(
-                  image: FileImage(File(p)),
-                  width: dim,
-                  height: dim,
-                  fit: BoxFit.cover,
-                ),
-              );
-            }
-            return ClipOval(
-              child: Image.network(
-                av,
-                width: dim,
-                height: dim,
-                fit: BoxFit.cover,
-                errorBuilder: (c, e, s) => _initial(context, cs, dim),
-              ),
-            );
-          },
+      if (av.startsWith('http') || (av.startsWith('/') || av.contains(':'))) {
+        return AvatarImage(
+          source: av,
+          isNetwork: av.startsWith('http'),
+          size: size,
+          fallback: _initial(context, cs, dim),
         );
-      } else if (av.startsWith('/') || av.contains(':')) {
-        final fixed = SandboxPathResolver.fix(av);
-        final f = File(fixed);
-        if (f.existsSync()) {
-          return ClipOval(
-            child: Image(
-              image: FileImage(f),
-              width: dim,
-              height: dim,
-              fit: BoxFit.cover,
-            ),
-          );
-        }
-        return _initial(context, cs, dim);
       } else {
         return _emoji(cs, av, dim);
       }

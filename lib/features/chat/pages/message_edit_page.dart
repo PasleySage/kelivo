@@ -76,7 +76,7 @@ class _MessageEditPageState extends State<MessageEditPage> {
       body: SafeArea(
         child: Padding(
           padding: const EdgeInsets.all(16),
-child: MediaQuery(
+          child: MediaQuery(
             data: mqData.copyWith(
               textScaler: TextScaler.linear(effectiveScale),
             ),

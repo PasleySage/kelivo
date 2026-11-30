@@ -1,3 +1,4 @@
+import 'package:Kelivo/core/services/chat/document_text_extractor.dart';
 import 'dart:io';
 
 import 'package:drift/drift.dart' show driftRuntimeOptions;
@@ -15,6 +16,7 @@ import 'package:Kelivo/core/models/assistant.dart';
 import 'package:Kelivo/core/models/chat_message.dart';
 import 'package:Kelivo/core/models/conversation.dart';
 import 'package:Kelivo/core/models/message_part.dart';
+import 'package:Kelivo/core/models/text_attachment_limit.dart';
 import 'package:Kelivo/core/providers/settings_provider.dart';
 import 'package:Kelivo/core/services/chat/chat_service.dart';
 import 'package:Kelivo/core/services/workspace/workspace_session_sync.dart';
@@ -251,6 +253,164 @@ void main() {
         apiMessages.single.containsKey(multimodalInternalDocumentPathsKey),
         isFalse,
       );
+    },
+  );
+
+  for (final extension in ['txt', 'md']) {
+    test(
+      'regular chat includes the full long .$extension attachment',
+      () async {
+        final s = await setUpService();
+        await s.settings.setAppLocale(const Locale('zh'));
+        notes.writeAsBytesSync([0xd6, 0xd0, 0xce, 0xc4]);
+        final text = '😀' * 100000 + '最后一条消息';
+        final file = File('${tempDir.path}/history.$extension')
+          ..writeAsStringSync(text);
+        final message = s.m.copyWith(
+          parts: [
+            ...s.m.parts,
+            FilePart(
+              uri: file.path,
+              name: 'history.$extension',
+              mime: 'text/plain',
+            ),
+          ],
+        );
+        final api = s.service.buildApiMessages(
+          messages: [message],
+          versionSelections: const {},
+          currentConversation: Conversation(title: 'test'),
+        );
+        await s.service.processUserMessagesForApi(
+          api,
+          s.settings,
+          null,
+          sourceMessages: [message],
+        );
+        final content = api.single['content'] as String;
+        expect(
+          content.contains(text),
+          isTrue,
+          reason: 'The request must include the end of the file.',
+        );
+        expect(content, contains('中文'));
+        expect(content.contains('建议拆分'), isFalse);
+      },
+    );
+  }
+
+  test(
+    'missing historical files do not block a later turn, but an unreadable current attachment is reported',
+    () async {
+      final s = await setUpService();
+      final current = ChatMessage(
+        id: 'new',
+        role: 'user',
+        conversationId: 'c1',
+        content: 'continue',
+      );
+      notes.deleteSync();
+      Future<String> prompt(List<ChatMessage> turns) async {
+        final api = s.service.buildApiMessages(
+          messages: turns,
+          versionSelections: const {},
+          currentConversation: Conversation(title: 'test'),
+        );
+        await s.service.processUserMessagesForApi(
+          api,
+          s.settings,
+          null,
+          sourceMessages: turns,
+        );
+        return api.map((m) => m['content']).join();
+      }
+
+      expect(await prompt([s.m, current]), contains('continue'));
+      await expectLater(
+        prompt([s.m]),
+        throwsA(
+          isA<AttachmentReadError>().having(
+            (error) => error.problem,
+            'reason',
+            AttachmentProblem.missing,
+          ),
+        ),
+      );
+      notes.writeAsBytesSync([0xd6, 0xd0, 0xce, 0xc4]);
+      expect(await prompt([s.m, current]), contains('中文'));
+    },
+  );
+
+  test(
+    'images stored as FileParts use the media path without a text probe',
+    () async {
+      final s = await setUpService();
+      final image = File('${tempDir.path}/image.png')
+        ..writeAsBytesSync([0, 0, 0, 1]);
+      final turn = ChatMessage(
+        id: 'old-image',
+        role: 'user',
+        conversationId: 'c1',
+        parts: [
+          const TextPart('view'),
+          FilePart(uri: image.path, name: 'image.png', mime: 'image/png'),
+        ],
+      );
+      final api = s.service.buildApiMessages(
+        messages: [turn],
+        versionSelections: const {},
+        currentConversation: Conversation(title: 'test'),
+      );
+      expect(
+        s.service.hasPendingAttachmentWork(
+          api,
+          s.settings,
+          sourceMessages: [turn],
+        ),
+        isFalse,
+      );
+      expect(
+        await s.service.processUserMessagesForApi(
+          api,
+          s.settings,
+          null,
+          sourceMessages: [turn],
+        ),
+        contains(image.path),
+      );
+      expect(api.single['content'], 'view');
+    },
+  );
+
+  test(
+    'truncated whitespace sends its notice without a huge empty content block',
+    () async {
+      final s = await setUpService();
+      await s.settings.setAppLocale(const Locale('en'));
+      await s.settings.setTextAttachmentLimitMiB(1);
+      notes.writeAsStringSync(
+        '\n' * TextAttachmentLimit.bytesPerMiB + 'omitted tail',
+      );
+      final api = s.service.buildApiMessages(
+        messages: [s.m],
+        versionSelections: const {},
+        currentConversation: Conversation(title: 'test'),
+      );
+      await s.service.processUserMessagesForApi(
+        api,
+        s.settings,
+        null,
+        sourceMessages: [s.m],
+      );
+      final prompt = api.single['content'] as String;
+      expect(
+        prompt,
+        contains(
+          'only the first ${TextAttachmentLimit.bytesPerMiB} characters were read',
+        ),
+      );
+      expect(prompt, isNot(contains('omitted tail')));
+      expect(prompt.length, lessThan(1000));
     },
   );
 

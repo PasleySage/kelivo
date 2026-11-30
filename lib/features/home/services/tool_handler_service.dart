@@ -1,3 +1,5 @@
+import '../../../core/models/usage_event.dart';
+import '../../../utils/kelivo_file_uri.dart';
 import '../../../core/services/api/request_image_context.dart';
 import '../../../core/services/api/request_tool_declarations.dart';
 import 'package:Kelivo/core/services/conversation_tool_permissions.dart';
@@ -21,6 +23,9 @@ import '../../../core/services/api/chat_api_service.dart';
 import '../../../core/services/api/builtin_tools.dart' as native_tools;
 import '../../../core/services/api/json_schema_utils.dart';
 import '../../../core/services/model_spec/model_spec_resolver.dart';
+import '../../../core/services/media/chat_image_generation_service.dart';
+import '../../../core/services/media/media_generation_runner.dart';
+import '../../../core/services/media/media_models.dart';
 import '../../../core/services/chat/chat_service.dart';
 import '../../../core/services/browser/browser_tools_service.dart';
 import '../../../core/services/mcp/mcp_tool_service.dart';
@@ -57,13 +62,7 @@ class ToolHandlerService {
     try {
       final chat = contextProvider.read<ChatService>();
       final workspaces = contextProvider.read<WorkspaceProvider>();
-      Future<void> Function(String skillId)? onSkillRead;
-      Future<void> Function()? onShellCompleted;
-      try {
-        final skills = contextProvider.read<SkillsService>();
-        onSkillRead = skills.incrementUseCount;
-        onShellCompleted = skills.rescan;
-      } catch (_) {}
+      final skills = contextProvider.read<SkillsService?>();
       return WorkspaceToolsService(
         registry: contextProvider.read<ToolRunRegistry>(),
         runtimeProvider: contextProvider.read<WorkspaceRuntimeProvider>(),
@@ -71,8 +70,9 @@ class ToolHandlerService {
         readPermissionState: ConversationToolPermissions.forChat(chat).read,
         permissionChanges: chat,
         touchLastUsed: workspaces.touchLastUsed,
-        onSkillRead: onSkillRead,
-        onShellCompleted: onShellCompleted,
+        onSkillRead: skills?.incrementUseCount,
+        refreshSkills: skills?.rescan,
+        isLinkedSkillEntrypoint: skills?.isLinkedEntrypointTarget,
         loadEnvironment: contextProvider
             .read<EnvironmentProvider?>()
             ?.loadExecutionConfig,
@@ -88,6 +88,12 @@ class ToolHandlerService {
   // Tool Schema Sanitization
   // ============================================================================
 
+  // Match the model segment, including names such as databricks-gemini-3-pro.
+  static final _geminiRelayId = RegExp(
+    r'^gemini-|[-_:]gemini-\d',
+    caseSensitive: false,
+  );
+
   /// Sanitize/translate JSON Schema to each provider's accepted subset.
   ///
   /// Different providers (Google, OpenAI, Claude) have different requirements
@@ -95,25 +101,85 @@ class ToolHandlerService {
   /// all providers.
   static Map<String, dynamic> sanitizeToolParametersForProvider(
     Map<String, dynamic> schema,
-    ProviderKind kind,
-  ) {
-    Map<String, dynamic> clone = _deepCloneMap(schema);
-    // Inline local references before translating provider-specific schema fields.
-    clone = resolveJsonSchemaRefs(
-      clone,
-      preserveJsonSchema: kind != ProviderKind.google,
-    );
-    if (kind != ProviderKind.google) return clone;
-    return _sanitizeGoogleNode(clone) as Map<String, dynamic>;
+    ProviderKind kind, {
+    String? upstreamModelId,
+    String? upstreamModelFamily,
+  }) {
+    final native = kind == ProviderKind.google;
+    final input = _deepCloneMap(schema);
+    final resolved = resolveJsonSchemaRefs(input, preserveJsonSchema: !native);
+    final family = upstreamModelFamily?.toLowerCase();
+    final geminiRelay =
+        kind == ProviderKind.openai &&
+        (family == 'gemini' ||
+            (family?.startsWith('gemini-') ?? false) ||
+            _geminiRelayId.hasMatch(upstreamModelId?.split('/').last ?? ''));
+    if (!native && !geminiRelay) return resolved;
+    if (geminiRelay &&
+        identical(input, resolved) &&
+        hasJsonSchemaReferences(resolved)) {
+      return resolved;
+    }
+    return _sanitizeGoogleNode(resolved, native: native, parameterRoot: true)
+        as Map<String, dynamic>;
   }
 
-  static dynamic _sanitizeGoogleNode(dynamic node) {
+  static dynamic _sanitizeGoogleNode(
+    dynamic node, {
+    required bool native,
+    bool parameterRoot = false,
+  }) {
     if (node is List) {
-      return node.map(_sanitizeGoogleNode).toList();
+      return [
+        for (final child in node) _sanitizeGoogleNode(child, native: native),
+      ];
     }
     if (node is! Map) return node;
 
     final m = Map<String, dynamic>.from(node);
+    // Function parameters themselves must remain an object on both transports.
+    if (!parameterRoot) {
+      final alternatives = geminiRequiredObjectAlternatives(m, native: native);
+      if (alternatives != null) {
+        return {
+          'anyOf': [
+            for (final option in alternatives)
+              _sanitizeGoogleNode(option, native: native),
+          ],
+        };
+      }
+    }
+    if (native) {
+      // A wrapper can delegate to its selected branch. When other validation
+      // keywords are present, they must be processed in their own scope.
+      final selected = firstStandaloneGoogleBranch(m);
+      if (selected != null) {
+        return _sanitizeGoogleNode(
+          selected,
+          native: true,
+          parameterRoot: parameterRoot,
+        );
+      }
+      _simplifyNativeGoogleNode(m);
+    }
+    if (m['items'] is Map || m['items'] is List) {
+      m['items'] = _sanitizeGoogleNode(m['items'], native: native);
+    }
+    if (m['properties'] is Map) {
+      m['properties'] = <String, dynamic>{
+        for (final entry in (m['properties'] as Map).entries)
+          entry.key as String: _sanitizeGoogleNode(entry.value, native: native),
+      };
+    }
+    if (!native) {
+      for (final key in ['anyOf', 'oneOf', 'allOf']) {
+        if (m[key] is List) m[key] = _sanitizeGoogleNode(m[key], native: false);
+      }
+    }
+    return m;
+  }
+
+  static void _simplifyNativeGoogleNode(Map<String, dynamic> m) {
     // Remove $schema as it's not needed for tool definitions
     m.remove(r'$schema');
 
@@ -139,29 +205,18 @@ class ToolHandlerService {
       m.remove('const');
     }
 
-    // Keep Google's existing conversion to the native Schema subset.
-    for (final key in [
-      'anyOf',
-      'oneOf',
-      'allOf',
-      'any_of',
-      'one_of',
-      'all_of',
-    ]) {
-      final variants = m[key];
-      if (variants is! List) continue;
-      if (variants.isNotEmpty) {
-        final first = variants.first;
-        final flattened = _sanitizeGoogleNode(first);
-        m.remove(key);
-        if (flattened is Map<String, dynamic>) {
-          m
-            ..remove('type')
-            ..remove('properties')
-            ..remove('items');
-          m.addAll(flattened);
-        }
+    for (final key in jsonSchemaCompositionKeywords) {
+      final variants = m.remove(key);
+      if (variants is! List || variants.isEmpty || variants.first is! Map) {
+        continue;
       }
+      final first = Map<String, dynamic>.from(variants.first as Map);
+      _simplifyNativeGoogleNode(first);
+      m
+        ..remove('type')
+        ..remove('properties')
+        ..remove('items')
+        ..addAll(first);
     }
 
     // Google's native Schema needs a single type.
@@ -175,19 +230,6 @@ class ToolHandlerService {
     if (items is List && items.isNotEmpty) {
       m['items'] = items.first;
     }
-    if (m['items'] is Map || m['items'] is List) {
-      m['items'] = _sanitizeGoogleNode(m['items']);
-    }
-
-    if (m['properties'] is Map) {
-      final props = Map<String, dynamic>.from(m['properties']);
-      final norm = <String, dynamic>{};
-      props.forEach((k, v) {
-        norm[k] = _sanitizeGoogleNode(v);
-      });
-      m['properties'] = norm;
-    }
-
     const allowed = {
       'type',
       'description',
@@ -195,9 +237,10 @@ class ToolHandlerService {
       'required',
       'items',
       'enum',
+      'pattern',
     };
+    if (m['type'] != 'string' || m['pattern'] is! String) m.remove('pattern');
     m.removeWhere((k, v) => !allowed.contains(k));
-    return m;
   }
 
   static Map<String, dynamic> _deepCloneMap(Map<String, dynamic> input) {
@@ -223,17 +266,31 @@ class ToolHandlerService {
   // Tool Definitions Builder
   // ============================================================================
 
-  McpToolRouteSnapshot captureMcpToolRoutes(
+  Future<McpToolRouteSnapshot> captureMcpToolRoutes(
     Assistant? assistant, {
     String? conversationId,
-  }) {
-    return contextProvider.read<McpToolService>().captureRoutesForAssistant(
-      contextProvider.read<McpProvider>(),
-      contextProvider.read<AssistantProvider>(),
+    bool discoverWorkspaceTools = false,
+  }) async {
+    final service = contextProvider.read<McpToolService>();
+    final provider = contextProvider.read<McpProvider>();
+    final assistants = contextProvider.read<AssistantProvider>();
+    final conversation = conversationId == null
+        ? null
+        : contextProvider.read<ChatService>().getConversation(conversationId);
+    if (discoverWorkspaceTools) {
+      return service.prepareRoutesForAssistant(
+        provider,
+        assistants,
+        assistantId: assistant?.id,
+        conversation: conversation,
+        reservedNames: BuiltInToolNames.all,
+      );
+    }
+    return service.captureRoutesForAssistant(
+      provider,
+      assistants,
       assistantId: assistant?.id,
-      conversation: conversationId == null
-          ? null
-          : contextProvider.read<ChatService>().getConversation(conversationId),
+      conversation: conversation,
       reservedNames: BuiltInToolNames.all,
     );
   }
@@ -271,9 +328,11 @@ class ToolHandlerService {
   }) {
     final List<Map<String, dynamic>> toolDefs = <Map<String, dynamic>>[];
     final supportsTools = isToolModel(providerKey, modelId);
-    final canImageInput = ModelSpecResolver.instance
-        .spec(settings.getProviderConfig(providerKey), modelId)
-        .supportsImageInput;
+    final model = ModelSpecResolver.instance.resolve(
+      settings.getProviderConfig(providerKey),
+      modelId,
+    );
+    final canImageInput = model.spec.supportsImageInput;
 
     // Search tool (skip when Gemini built-in search is active)
     if (assistant?.searchEnabled == true &&
@@ -309,10 +368,23 @@ class ToolHandlerService {
     }
 
     // Local tools
+    final imageModel =
+        conversationId != null &&
+            !_isTemporaryConversation(conversationId) &&
+            supportsTools &&
+            (assistant?.localToolIds.contains(LocalToolNames.generateImage) ??
+                false)
+        ? resolveDefaultImageModel(settings)
+        : null;
     toolDefs.addAll(
       LocalToolsService.buildToolDefinitions(
         assistant: assistant,
         supportsTools: supportsTools,
+        imageReferenceLimit: imageModel?.capabilities
+            .referenceLimits(const {})
+            .max,
+        minimumImageReferences:
+            imageModel?.capabilities.referenceLimits(const {}).min ?? 0,
       ).where(
         (definition) =>
             (definition['function'] as Map)['name'] !=
@@ -326,6 +398,7 @@ class ToolHandlerService {
       settings: settings,
       assistant: assistant,
       providerKey: providerKey,
+      model: model,
       supportsTools: supportsTools,
       mcpRouteSnapshot: mcpRouteSnapshot,
       conversationId: conversationId,
@@ -367,6 +440,7 @@ class ToolHandlerService {
     required SettingsProvider settings,
     required Assistant? assistant,
     required String providerKey,
+    required ResolvedModelSpec model,
     required bool supportsTools,
     McpToolRouteSnapshot? mcpRouteSnapshot,
     String? conversationId,
@@ -393,6 +467,16 @@ class ToolHandlerService {
       providerCfg.id,
       explicitType: providerCfg.providerType,
     );
+    final upstreamId = model.spec.upstreamId;
+    final catalog = model.catalog?.model;
+    // A lookup can fall back to the display alias. Only use family metadata
+    // from the model that will actually receive the tool declaration.
+    final family =
+        catalog != null &&
+            catalog.id.split('/').last.toLowerCase() ==
+                upstreamId.split('/').last.toLowerCase()
+        ? catalog.family
+        : null;
 
     return tools.map((t) {
       Map<String, dynamic> baseSchema;
@@ -414,6 +498,8 @@ class ToolHandlerService {
       final sanitized = sanitizeToolParametersForProvider(
         baseSchema,
         providerKind,
+        upstreamModelId: upstreamId,
+        upstreamModelFamily: family,
       );
       return {
         'type': 'function',
@@ -455,6 +541,15 @@ class ToolHandlerService {
     try {
       permissionChat = contextProvider.read<ChatService>();
     } catch (_) {}
+    final runner = contextProvider.read<MediaGenerationRunner?>();
+    final imageGeneration = runner == null || permissionChat == null
+        ? null
+        : ChatImageGenerationService(
+            runner: runner,
+            chat: permissionChat,
+            settings: settings,
+          );
+    final imageCalls = <(String, String), Future<ClientToolResult>>{};
     final routes =
         mcpRouteSnapshot ??
         toolSvc.captureRoutesForAssistant(
@@ -510,27 +605,34 @@ class ToolHandlerService {
         }
       }
 
-      checkEnabled();
-      await permission.authorize(
-        needed: toolSvc.toolNeedsApprovalForAssistant(
-          mcp,
-          assistantProvider,
-          assistantId: assistant?.id,
-          conversation: conversationId == null
-              ? null
-              : permissionChat?.getConversation(conversationId),
-          toolName: name,
-          routeSnapshot: routes,
-          reservedNames: BuiltInToolNames.all,
-        ),
-        arguments: args,
+      bool needsApproval() => toolSvc.toolNeedsApprovalForAssistant(
+        mcp,
+        assistantProvider,
+        assistantId: assistant?.id,
+        conversation: conversationId == null
+            ? null
+            : permissionChat?.getConversation(conversationId),
+        toolName: name,
+        routeSnapshot: routes,
+        reservedNames: BuiltInToolNames.all,
       );
       checkEnabled();
+      final needed = needsApproval();
+      await permission.authorize(needed: needed, arguments: args);
+      checkEnabled();
+      if (!needed && needsApproval()) {
+        await permission.authorize(needed: true, arguments: args);
+        checkEnabled();
+      }
       return toolSvc.callToolForAssistant(
         mcp,
         assistantProvider,
         assistantId: assistant?.id,
         conversation: conversationId == null
+            ? null
+            : permissionChat?.getConversation(conversationId),
+        checkPermission: permission.checkAuthorized,
+        readConversation: () => conversationId == null
             ? null
             : permissionChat?.getConversation(conversationId),
         toolName: name,
@@ -548,8 +650,56 @@ class ToolHandlerService {
       final permission = permissionFor(name, toolCallId);
       Future<Object?> execute() async {
         try {
+          if (name == LocalToolNames.generateImage) {
+            final imageContext = RequestImageContext.current;
+            final declarations = RequestToolDeclarations.current;
+            bool enabled() =>
+                assistant != null &&
+                (assistantProvider
+                        .getById(assistant.id)
+                        ?.localToolIds
+                        .contains(name) ??
+                    false);
+            if (imageGeneration == null ||
+                imageContext == null ||
+                conversationId == null ||
+                !enabled() ||
+                (declarations != null &&
+                    declarations.advertisedName(name) == null)) {
+              return ChatImageGenerationService.error(
+                'The image generation tool is unavailable.',
+              );
+            }
+            Future<ClientToolResult> run() => imageGeneration.run(
+              args,
+              conversationId: conversationId,
+              context: imageContext,
+              enabled: enabled,
+              toolCallId: toolCallId,
+            );
+            final id = toolCallId;
+            return id == null || id.isEmpty
+                ? await run()
+                : await imageCalls.putIfAbsent((
+                    imageContext.targetMessageId,
+                    id,
+                  ), run);
+          }
+          final candidateHandle = name == ViewImageTool.name
+              ? ViewImageTool.imageIdFromPath(args['path'])
+              : null;
+          final handleInPath =
+              candidateHandle != null &&
+                  RequestImageContext.current?.isGeneratedHandle(
+                        candidateHandle,
+                      ) ==
+                      true
+              ? candidateHandle
+              : null;
           if (name == ViewImageTool.name &&
-              (args['image_id'] != null || args['path'] == null)) {
+              (args['image_id'] != null ||
+                  args['path'] == null ||
+                  handleInPath != null)) {
             if (args['path'] != null && args['image_id'] != null) {
               return _toolError(
                 error: 'invalid_arguments',
@@ -566,22 +716,36 @@ class ToolHandlerService {
                 'Image is unavailable in the current conversation context.',
               );
             }
-            if (!(await chat.imageContextSettings(
+            final imageSettings = await chat.imageContextSettings(
               conversationId,
-            )).allowRecall) {
-              return const ClientToolResult(
-                'Image recall is disabled for this conversation. Ask the user to attach the image again if needed.',
-              );
-            }
+            );
             final allowed = await chat.imageContextHistory(
               conversationId,
               throughMessageId: imageContext.targetMessageId,
             );
-            return imageContext.readImage(
-              (args['image_id'] ?? '').toString(),
+            final handle = (args['image_id'] ?? handleInPath ?? '').toString();
+            final result = imageContext.readImage(
+              handle,
+              allowHistory: imageSettings.allowRecall,
               allowedMessages: allowed.map((m) => m.id).toSet(),
+              excluded: imageSettings.excluded,
               offset: args['offset'] is int ? args['offset'] as int : 0,
             );
+            final source = mcpResultImageUris(
+              readMcpResultMetadata(result.metadata),
+            ).firstOrNull;
+            if (source != null &&
+                KelivoFileUri.generationImageItemId(source) != null &&
+                (await chat.chatRepositoryOrNull?.mediaRepository.ownsImage(
+                          source,
+                        ) !=
+                        true ||
+                    await imageContext.localAttachmentPath(handle) == null)) {
+              return const ClientToolResult(
+                'This image was removed from Creation and is no longer available.',
+              );
+            }
+            return result;
           }
           if (name == ViewImageTool.name && workspaceContext == null) {
             return _toolError(
@@ -834,6 +998,11 @@ class ToolHandlerService {
           ? (assistant.reasoning ?? ReasoningRequest.auto)
           : ReasoningRequest.off;
       memoryLlmCall = (prompt) => ChatApiService.generateText(
+        attribution: UsageAttribution(
+          UsagePurpose.memory,
+          conversationId: conversationId,
+          assistantId: assistant.id,
+        ),
         conversationId: conversationId,
         config: cfg,
         modelId: mdlId,

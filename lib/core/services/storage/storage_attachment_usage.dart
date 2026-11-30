@@ -3,20 +3,30 @@ import 'dart:io';
 import 'dart:isolate';
 
 import 'package:path/path.dart' as p;
+import 'package:markstream/markstream_core.dart';
 import 'package:sqlite3/sqlite3.dart';
+import 'package:uuid/uuid.dart';
 
 import '../../database/app_database.dart';
-import '../../database/chat_database_repository.dart' show assetLocalPaths;
+import '../../database/chat_database_repository.dart'
+    show assetLocalPaths, ChatStorageMetaKeys;
 import '../workspace/workspace_file_coordinator.dart';
+import '../workspace/workspace_session_sync.dart'
+    show deleteSessionAttachmentCopies;
 import '../workspace/file_link_resolver.dart';
 import 'attachment_file_lock.dart';
 import '../../models/avatar_config.dart';
+import '../../models/message_part.dart';
+import '../../models/context_operation.dart';
+import '../../models/native_compaction.dart';
 import '../../utils/chat_image_result.dart';
 import '../../models/mcp_presentation.dart';
 import '../../../shared/markdown/markdown_image_sources.dart';
 import '../../../utils/app_directories.dart';
 import '../../../utils/kelivo_file_uri.dart';
 import '../../../utils/sandbox_path_resolver.dart';
+
+part 'storage_chat_image_removal.dart';
 
 enum StorageImageKind { chat, tool, avatar }
 
@@ -58,17 +68,22 @@ class StorageAttachmentUsage {
       (await AppDirectories.getAppDataDirectory()).path,
       AppDatabase.databaseFileName,
     );
-    final usage = await Isolate.run(
-      () => _load(databasePath, root, includeMessages),
+    final transient = AttachmentFileLock.captureTransient();
+    return Isolate.run(
+      () => readInWorker(databasePath, root, includeMessages: includeMessages)
+        ..includeConversations(
+          transient.resolve(),
+          generationActive: transient.generationActive,
+        ),
     );
-    usage.includeConversations(
-      AttachmentFileLock.transientReferences,
-      generationActive: AttachmentFileLock.hasActiveTransientGeneration,
-    );
-    return usage;
   }
 
-  static StorageAttachmentUsage _load(String path, String root, bool messages) {
+  /// Synchronous read for callers already running on a worker isolate.
+  static StorageAttachmentUsage readInWorker(
+    String path,
+    String root, {
+    bool includeMessages = true,
+  }) {
     if (!File(path).existsSync()) {
       return StorageAttachmentUsage._(root, _AttachmentReferences());
     }
@@ -77,7 +92,7 @@ class StorageAttachmentUsage {
       database.execute('BEGIN');
       return StorageAttachmentUsage._(
         root,
-        _readReferences(database, messages, root),
+        _readReferences(database, includeMessages, root),
       );
     } finally {
       database.close();
@@ -131,20 +146,25 @@ class StorageAttachmentUsage {
     Set<String> protectedPaths = const {},
     bool sessionCopies = false,
     bool generationActive = false,
+    File? referenceDatabase,
+    Set<String> creationReferenceCopies = const {},
   }) async {
-    final root = (await AppDirectories.getContentDirectory()).path;
-    final databasePath = p.join(
-      (await AppDirectories.getAppDataDirectory()).path,
-      AppDatabase.databaseFileName,
-    );
-    final transient = AttachmentFileLock.transientReferences;
-    generationActive |= AttachmentFileLock.hasActiveTransientGeneration;
     final targets = paths.toSet();
     if (targets.isEmpty) return {};
+    final root = (await AppDirectories.getContentDirectory()).path;
+    final databasePath =
+        referenceDatabase?.path ??
+        p.join(
+          (await AppDirectories.getAppDataDirectory()).path,
+          AppDatabase.databaseFileName,
+        );
+    final requireDatabase = referenceDatabase != null;
+    final transient = AttachmentFileLock.captureTransient();
     return Isolate.run(() {
       final database = File(databasePath).existsSync()
           ? sqlite3.open(databasePath, mode: OpenMode.readWrite)
           : null;
+      if (requireDatabase && database == null) return <String>{};
       try {
         database?.execute('PRAGMA busy_timeout = 5000');
         database?.execute('BEGIN IMMEDIATE');
@@ -155,10 +175,35 @@ class StorageAttachmentUsage {
               : _readReferences(database, true, root),
         );
         usage.includeConversations(
-          transient,
-          generationActive: generationActive,
+          transient.resolve(),
+          generationActive: generationActive || transient.generationActive,
         );
         final protected = usage._resolveSet(protectedPaths);
+        final snapshots = <String>{
+          if (requireDatabase)
+            for (final uri in creationReferenceCopies)
+              if (KelivoFileUri.isGenerationReferenceSnapshot(uri))
+                KelivoFileUri.resolveToAbsolute(uri, root: root)!,
+        };
+        if (snapshots.isNotEmpty) {
+          // A newer edit may have acquired this reference between maintenance passes.
+          final retained = database!.select(
+            r"""
+            SELECT DISTINCT json_extract(r.value,'$.path') AS path
+            FROM generation_batch_rows b,json_each(b.references_json) r
+            WHERE json_extract(r.value,'$.path') IN (SELECT value FROM json_each(?))
+          """,
+            [jsonEncode(creationReferenceCopies.toList())],
+          );
+          for (final row in retained) {
+            snapshots.remove(
+              KelivoFileUri.resolveToAbsolute(
+                row['path'] as String,
+                root: root,
+              ),
+            );
+          }
+        }
         final roots = [
           for (final dir
               in (sessionCopies
@@ -174,13 +219,24 @@ class StorageAttachmentUsage {
         final removed = <String>{};
         for (final path in targets) {
           final normalized = p.normalize(p.absolute(path));
-          if (!roots.any((dir) => p.isWithin(dir, normalized))) continue;
+          final snapshot = snapshots.contains(normalized);
+          if (!snapshot && !roots.any((dir) => p.isWithin(dir, normalized))) {
+            continue;
+          }
           if (FileSystemEntity.typeSync(normalized, followLinks: false) !=
               FileSystemEntityType.file) {
             continue;
           }
           final real = File(normalized).resolveSymbolicLinksSync();
-          if (!realRoots.any((dir) => p.isWithin(dir, real))) continue;
+          if (snapshot) {
+            final expected = p.join(
+              Directory(root).resolveSymbolicLinksSync(),
+              p.relative(normalized, from: root),
+            );
+            if (!p.equals(real, expected)) continue;
+          } else if (!realRoots.any((dir) => p.isWithin(dir, real))) {
+            continue;
+          }
           if (usage.isInUse(normalized) ||
               usage.isInUse(real) ||
               protected.contains(normalized) ||
@@ -213,8 +269,9 @@ class StorageAttachmentUsage {
       (await AppDirectories.getAppDataDirectory()).path,
       AppDatabase.databaseFileName,
     );
-    final transient = AttachmentFileLock.transientReferences;
-    final generationActive = AttachmentFileLock.hasActiveTransientGeneration;
+    final transient = includeOrphans
+        ? AttachmentFileLock.captureTransient()
+        : null;
     return WorkspaceFileCoordinator.run(
       sessions.path,
       () => Isolate.run(() {
@@ -238,8 +295,8 @@ class StorageAttachmentUsage {
                 : _readReferences(database, true, root),
           );
           usage.includeConversations(
-            transient,
-            generationActive: generationActive,
+            transient!.resolve(),
+            generationActive: transient.generationActive,
           );
           usage._protected.addAll(usage._resolveSet(protectedPaths));
           final ids = database == null
@@ -559,6 +616,13 @@ _AttachmentReferences _readReferences(
         if (avatar?.type == AvatarType.file) add(appearance, avatar!.value);
       }
     }
+  }
+  for (final row in database.select(
+    'SELECT payload FROM search_service_rows',
+  )) {
+    final payload = jsonDecode(row['payload'] as String) as Map;
+    final avatar = AvatarConfig.fromJson(payload['avatar']);
+    if (avatar?.type == AvatarType.file) add(appearance, avatar!.value);
   }
   for (final row in database.select(
     "SELECT key, value FROM preference_rows "

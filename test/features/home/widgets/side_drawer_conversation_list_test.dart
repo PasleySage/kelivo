@@ -11,6 +11,9 @@ import 'package:Kelivo/core/providers/tag_provider.dart';
 import 'package:Kelivo/core/services/chat/chat_service.dart';
 import 'package:Kelivo/core/models/conversation.dart';
 import 'package:Kelivo/features/home/widgets/side_drawer.dart';
+import 'package:Kelivo/features/search/controllers/conversation_search_controller.dart';
+import 'package:Kelivo/features/search/pages/conversation_search_page.dart';
+import 'package:Kelivo/features/search/widgets/conversation_search_list.dart';
 import 'package:Kelivo/features/home/widgets/conversation_title_builder.dart';
 import 'package:Kelivo/features/home/pages/home_mobile_layout.dart';
 import 'package:Kelivo/shared/animations/status_animation.dart';
@@ -22,6 +25,7 @@ import 'package:Kelivo/l10n/app_localizations.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hive_flutter/hive_flutter.dart';
 // ignore: depend_on_referenced_packages
@@ -171,8 +175,6 @@ void main() {
     bool desktopTopicsOnly = true,
     bool desktopAssistantsOnly = false,
     bool useDesktopTabs = false,
-    bool globalSearchMode = false,
-    String globalSearchQuery = '',
     Locale locale = const Locale('en'),
     ValueNotifier<Locale>? localeListenable,
     ValueNotifier<Set<String>>? loadingConversationIds,
@@ -182,6 +184,7 @@ void main() {
     SettingsProvider? settingsProvider,
     FutureOr<void> Function(String id, {bool closeDrawer})?
     onSelectConversation,
+    Future<void> Function(String, String, String?)? onOpenSearchResult,
   }) async {
     tester.view.physicalSize = mobileDrawer == null
         ? const Size(1200, 900)
@@ -222,12 +225,7 @@ void main() {
                   onSelectModel: () {},
                   canToggleTemporaryConversation: false,
                   temporaryConversationEnabled: false,
-                  globalSearchMode: false,
-                  globalSearchQuery: '',
-                  onGlobalSearchQueryChanged: (_) {},
-                  onEnterGlobalSearch: () {},
-                  onExitGlobalSearch: () {},
-                  onOpenGlobalSearchResult: (_, _, _) async {},
+                  onOpenSearchResult: onOpenSearchResult ?? (_, _, _) async {},
                   body: const SizedBox.expand(),
                 ),
               )
@@ -240,10 +238,9 @@ void main() {
                   desktopAssistantsOnly: desktopAssistantsOnly,
                   useDesktopTabs: useDesktopTabs,
                   loadingConversationIds: loadingIds,
-                  globalSearchMode: globalSearchMode,
-                  globalSearchQuery: globalSearchQuery,
                   showBottomBar: false,
                   onSelectConversation: onSelectConversation,
+                  onOpenSearchResult: onOpenSearchResult,
                 ),
               ),
       );
@@ -283,6 +280,13 @@ void main() {
             create: (_) => TagProvider(preferences: tagPrefs),
           ),
           ChangeNotifierProvider(create: (_) => UpdateProvider()),
+          ChangeNotifierProvider(
+            create: (context) => ConversationSearchController(
+              chatService: context.read<ChatService>(),
+              assistantProvider: context.read<AssistantProvider>(),
+              businessPreferences: createBusinessTestPreferences(),
+            ),
+          ),
         ],
         child: localeListenable == null
             ? withLoadingIds(locale)
@@ -1298,30 +1302,113 @@ void main() {
     });
   });
 
-  testWidgets(
-    'global search mode uses its independent results path without errors',
-    (tester) async {
-      await asDesktop(() async {
-        final service = createService();
-        await tester.runAsync(() async {
-          await service.init();
-          await service.createConversation(title: 'Should Not Appear As Tile');
-        });
-        await pumpDrawer(
-          tester,
-          service,
-          desktopTopicsOnly: false,
-          globalSearchMode: true,
-        );
-        expect(tester.takeException(), isNull);
-        expect(find.byType(SideDrawer), findsOneWidget);
-        // Independent path: conversation tiles from the topics list are absent.
-        expect(find.byType(SideDrawer.debugChatTileType), findsNothing);
-        final l10n = AppLocalizations.of(
-          tester.element(find.byType(SideDrawer)),
-        )!;
-        expect(find.text(l10n.sideDrawerGlobalSearchEmptyHint), findsOneWidget);
+  testWidgets('the mobile sidebar capsule opens search and a chosen topic '
+      'closes the drawer', (tester) async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.android;
+    try {
+      final service = createService();
+      late Conversation topic;
+      await tester.runAsync(() async {
+        await service.init();
+        topic = await service.createConversation(title: 'Quarterly budget');
       });
-    },
-  );
+      final drawer = InteractiveDrawerController();
+      addTearDown(drawer.dispose);
+      final opened = <(String, String, String?)>[];
+      await pumpDrawer(
+        tester,
+        service,
+        mobileDrawer: drawer,
+        onOpenSearchResult: (conversationId, messageId, surfaceKey) async =>
+            opened.add((conversationId, messageId, surfaceKey)),
+      );
+      await drawer.open();
+      await tester.pumpAndSettle();
+      final l10n = AppLocalizations.of(
+        tester.element(find.byType(SideDrawer)),
+      )!;
+
+      // The capsule is an entry, not a field that filters the list in place.
+      expect(find.byType(EditableText), findsNothing);
+      await tester.tap(find.text(l10n.conversationSearchHint));
+      await tester.pumpAndSettle();
+      expect(find.byType(ConversationSearchPage), findsOneWidget);
+
+      await tester.enterText(find.byType(EditableText), 'budget');
+      final search = tester
+          .element(find.byType(ConversationSearchList))
+          .read<ConversationSearchController>();
+      // Each database answer arrives in real time and resumes on a pump.
+      for (var i = 0; i < 100 && !search.settled; i++) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 10)),
+        );
+        await tester.pump(const Duration(milliseconds: 50));
+      }
+      expect(search.settled, isTrue);
+      await tester.pump(const Duration(milliseconds: 500));
+      await tester.tap(
+        find.descendant(
+          of: find.byType(ConversationSearchList),
+          matching: find.textContaining('Quarterly', findRichText: true),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(find.byType(ConversationSearchPage), findsNothing);
+      expect(opened, [(topic.id, '', null)]);
+      expect(drawer.isOpen, isFalse);
+    } finally {
+      debugDefaultTargetPlatformOverride = null;
+    }
+  });
+
+  testWidgets('desktop search keeps its height when switching between the '
+      'assistant filter and the topic search entry', (tester) async {
+    await asDesktop(() async {
+      final service = createService();
+      await tester.runAsync(() => service.init());
+      await pumpDrawer(
+        tester,
+        service,
+        desktopTopicsOnly: false,
+        useDesktopTabs: true,
+      );
+      final l10n = AppLocalizations.of(
+        tester.element(find.byType(SideDrawer)),
+      )!;
+      final assistantFilter = find.byKey(
+        const ValueKey('sidebar-assistant-filter'),
+      );
+      final topicEntry = find.byKey(const ValueKey('sidebar-search-entry'));
+      final tabs = find.byKey(const ValueKey('desktopSidebarTabsSurface'));
+      final assistantHeight = tester.getSize(assistantFilter).height;
+      final tabTop = tester.getTopLeft(tabs).dy;
+
+      await tester.tap(find.text(l10n.desktopSidebarTabTopics));
+      await tester.pump();
+      expect(tester.getTopLeft(tabs).dy, tabTop);
+      await tester.pumpAndSettle();
+      expect(tester.getSize(topicEntry).height, assistantHeight);
+      expect(find.byType(TextField), findsNothing);
+
+      await tester.tap(topicEntry);
+      await tester.pumpAndSettle();
+      final panelField = find.byType(EditableText);
+      expect(panelField, findsOneWidget);
+      expect(find.text(l10n.conversationSearchKeyOpen), findsOneWidget);
+      await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+      await tester.pumpAndSettle();
+      expect(find.byType(EditableText), findsNothing);
+
+      await tester.tap(find.text(l10n.desktopSidebarTabAssistants));
+      await tester.pumpAndSettle();
+      expect(tester.getTopLeft(tabs).dy, tabTop);
+      expect(topicEntry, findsNothing);
+      expect(
+        tester.widget<TextField>(assistantFilter).decoration?.hintText,
+        l10n.sideDrawerSearchAssistantsHint,
+      );
+    });
+  });
 }

@@ -21,6 +21,7 @@ import '../../database/business_preferences.dart';
 import '../../database/business_restore_service.dart';
 import '../../database/business_settings_router.dart';
 import '../../database/app_database.dart';
+import '../../database/message_search_index.dart';
 import '../../database/message_timeline_index.dart';
 import '../../database/chat_database_repository.dart';
 import '../../database/schema_migrations.dart';
@@ -35,8 +36,10 @@ import '../migration/legacy_message_content_decoder.dart';
 import '../migration/legacy_record_sanitizer.dart';
 import '../../utils/multimodal_input_utils.dart';
 import '../../../utils/app_directories.dart';
+import '../../../utils/kelivo_file_uri.dart';
 import '../../../utils/sandbox_path_resolver.dart';
 import '../../database/backup_portability.dart';
+import '../../database/media_repository.dart';
 import 'backup_settings_validator.dart';
 import 'restore_bundle_preparation.dart';
 import 'restore_durability.dart';
@@ -46,6 +49,8 @@ import 'backup_staging.dart';
 import 'backup_partials.dart';
 import 'backup_cancel_token.dart';
 import 'backup_encryption.dart';
+import 'backup_file_digest.dart';
+import 'backup_archive_limits.dart';
 import 'backup_isolate_runner.dart';
 import 'backup_task_progress.dart';
 import 'streaming_zip_entry.dart';
@@ -65,6 +70,10 @@ typedef PreparedBackupArchive = ({
   ChatDatabaseSnapshotInfo? info,
   String appVersion,
 });
+
+final class BackupArchiveTooNew extends FormatException {
+  const BackupArchiveTooNew() : super('manifest_version');
+}
 
 /// What restoring a backup file would mean for this build, determined from its
 /// manifest alone.
@@ -129,6 +138,7 @@ List<MessagePart> _normalizeAttachmentPartUris(List<MessagePart> parts) {
             uri: uri,
             mime: part.mime,
             assetId: part.assetId,
+            generationItemId: part.generationItemId,
             unavailable: part.unavailable,
           ),
         );
@@ -173,6 +183,7 @@ List<MessagePart> _remapRestoredAttachmentPartUris(List<MessagePart> parts) {
             uri: uri,
             mime: part.mime,
             assetId: part.assetId,
+            generationItemId: part.generationItemId,
             unavailable: part.unavailable,
           ),
         );
@@ -220,6 +231,7 @@ List<MessagePart> recomputeAttachmentAvailability(
           uri: part.uri,
           mime: part.mime,
           assetId: part.assetId,
+          generationItemId: part.generationItemId,
           unavailable: unavailable,
         ),
       );
@@ -302,20 +314,13 @@ class DataSync {
     'skills',
     'workspaces',
     'sessions',
+    'generations',
   ];
 
   /// File-name prefix for backups created by this build (kelivomeow), so its
   /// zips are distinguishable from stock Kelivo's at a glance. Restore does
   /// not depend on the file name, so old stock backups keep working.
   static const _backupNamePrefix = 'kelivo_backup_skill_';
-  // A 16 MiB metadata cap keeps manifest parsing and entry metadata bounded.
-  static const _maxManifestBytes = 16 * 1024 * 1024;
-  // Settings are parsed as one JSON object, so keep their decoded input bound.
-  static const _maxSettingsBytes = 1024 * 1024 * 1024;
-  // ZIP64 supports larger entries. Restore keeps explicit, diagnosable bounds.
-  static const _maxRestoreEntryBytes = 8 * 1024 * 1024 * 1024;
-  static const _maxRestoreTotalBytes = 16 * 1024 * 1024 * 1024;
-  static const _maxRestoreEntries = 100000;
 
   final ChatService chatService;
   final BusinessRepository businessRepository;
@@ -323,6 +328,9 @@ class DataSync {
   final RestoreDurability? _restoreDurability;
   BackupMergeReport? _lastMergeReport;
   BackupMergeReport? get lastMergeReport => _lastMergeReport;
+  Future<bool> get _hasCreations =>
+      chatService.chatRepositoryOrNull?.mediaRepository.hasCreations ??
+      businessRepository.hasCreations;
 
   DataSync({
     required this.chatService,
@@ -361,33 +369,40 @@ class DataSync {
   }) {
     var canResume = true;
     void Function()? resumeUi;
-    return _runLiveBusinessRestore<void>(() async {
-      await RestoreBundlePreparation.prepare(
-        appDataDirectory: Directory(appDataPath),
-        extractedDirectory: Directory(extractedPath),
-        sourceManifestSha256: sourceManifestSha256,
-        bundleIncludesChats: includeChats,
-        bundleIncludesFiles: includeFiles,
-        restoreChats: restoreChats,
-        restoreFiles: restoreFiles,
-        scope: scope,
-        validatedSettings: validatedSettings,
-        onProgress: onProgress,
-        cancelToken: cancelToken,
-        durability: _restoreDurability,
-        beforePublish: () async {
-          final uiStore = chatService.chatRepositoryOrNull?.genUiStates;
-          await uiStore?.pauseAndDrain();
-          resumeUi = uiStore?.resume;
-          // This conclusion also controls settings, even with no mounted UI store.
-          canResume = false;
-        },
-        onUnpublishedDiscarded: () {
-          canResume = true;
-          resumeUi?.call();
-        },
-      );
-    }, canResumeOnError: () => canResume);
+    return _runLiveBusinessRestore<void>(
+      () => AttachmentFileLock.synchronized(() async {
+        final media = chatService.chatRepositoryOrNull?.mediaRepository;
+        await RestoreBundlePreparation.prepare(
+          appDataDirectory: Directory(appDataPath),
+          extractedDirectory: Directory(extractedPath),
+          consumeExtractedFiles: true,
+          sourceManifestSha256: sourceManifestSha256,
+          bundleIncludesChats: includeChats,
+          bundleIncludesFiles: includeFiles,
+          restoreChats: restoreChats,
+          restoreFiles: restoreFiles,
+          scope: scope,
+          validatedSettings: validatedSettings,
+          onProgress: onProgress,
+          cancelToken: cancelToken,
+          durability: _restoreDurability,
+          beforePublish: () async {
+            final uiStore = chatService.chatRepositoryOrNull?.genUiStates;
+            await uiStore?.pauseAndDrain();
+            resumeUi = uiStore?.resume;
+            media?.pauseWrites();
+            // This conclusion also controls settings, even with no mounted UI store.
+            canResume = false;
+          },
+          onUnpublishedDiscarded: () {
+            canResume = true;
+            resumeUi?.call();
+            media?.resumeWrites();
+          },
+        );
+      }),
+      canResumeOnError: () => canResume,
+    );
   }
 
   /// Prepares a local snapshot without opening the live database or providers.
@@ -437,7 +452,9 @@ class DataSync {
             ),
             onProgress: onProgress,
           );
-      if (!info.includeChats || info.databaseInfo == null) {
+      if (!info.scope.includes(BackupCategory.chats) ||
+          !info.includeChats ||
+          info.databaseInfo == null) {
         throw const FormatException('restore_preparation_database_required');
       }
       final settings = await runBackupIsolate<Map<String, dynamic>, String>(
@@ -505,39 +522,77 @@ class DataSync {
     );
     Object? failure;
     try {
-      await runBackupIsolate<void, _BackupExtractArgs>(
-        body: _extractZipInIsolate,
-        payload: _BackupExtractArgs(
-          zipPath: snapshot.path,
-          extractDirPath: extracted.path,
-        ),
+      final prepared = await prepareLocalCopyDatabase(
+        source: snapshot,
+        directory: extracted,
+        isArchive: true,
       );
-      final info =
-          await runBackupIsolate<_VersionedBackupInfo, _BackupPreflightArgs>(
-            body: _preflightVersionedBackupInIsolate,
-            payload: _BackupPreflightArgs(
-              manifestPath: p.join(extracted.path, _manifestEntryName),
-              extractDirPath: extracted.path,
-              allowUnverifiedForwardCompatible: false,
-            ),
-          );
-      if (!info.includeChats) {
-        throw const FormatException('restore_preparation_database_required');
-      }
-      final settings = await runBackupIsolate<Map<String, dynamic>, String>(
-        body: _readSettingsJsonInIsolate,
-        payload: p.join(extracted.path, 'settings.json'),
-      );
-      BackupSettingsValidator.normalizeAndValidate(settings);
-      // Preflight already validated the database on its worker isolate. Reuse
-      // those verified counts instead of blocking the UI with a second pass.
-      return info.databaseInfo!;
+      return prepared.info;
     } catch (error) {
       failure = error;
       rethrow;
     } finally {
       await deleteTempDirectoryWhenIsolateSafe(extracted, error: failure);
     }
+  }
+
+  /// Prepares a disposable database for inspection. The caller owns [directory].
+  static Future<({File file, ChatDatabaseSnapshotInfo info})>
+  prepareLocalCopyDatabase({
+    required File source,
+    required Directory directory,
+    required bool isArchive,
+    BackupProgressSink? onProgress,
+    BackupCancelToken? cancelToken,
+  }) async {
+    final file = File(
+      p.join(
+        directory.path,
+        isArchive ? _databaseEntryName : AppDatabase.databaseFileName,
+      ),
+    );
+    final info = await runBackupIsolate(
+      payload: (
+        source: source.path,
+        directory: directory.path,
+        file: file.path,
+        isArchive: isArchive,
+      ),
+      cancelToken: cancelToken,
+      onProgress: onProgress,
+      body: (ctx, args) async {
+        ctx.throwIfCancelled();
+        if (!args.isArchive) {
+          ctx.reportProgress(
+            const BackupProgress(
+              phase: BackupPhase.checkingDatabase,
+              processed: 0,
+            ),
+          );
+          return _prepareDatabaseFamily(File(args.source), File(args.file));
+        }
+        _extractZipSync(args.source, args.directory, ctx: ctx);
+        final info = await _preflightVersionedBackup(
+          manifestPath: p.join(args.directory, _manifestEntryName),
+          extractDirPath: args.directory,
+          ctx: ctx,
+        );
+        if (!info.scope.includes(BackupCategory.chats) ||
+            !info.includeChats ||
+            info.databaseInfo == null) {
+          throw const FormatException('restore_preparation_database_required');
+        }
+        BackupSettingsValidator.normalizeAndValidate(
+          _readSettingsJsonInIsolate(
+            ctx,
+            p.join(args.directory, 'settings.json'),
+          ),
+        );
+        return info.databaseInfo!;
+      },
+    );
+    cancelToken?.throwIfCancelled();
+    return (file: file, info: info);
   }
 
   // ===== WebDAV helpers =====
@@ -663,10 +718,15 @@ class DataSync {
         '    <d:displayname/>\n'
         '  </d:prop>\n'
         '</d:propfind>';
-    final res = await http.Client().send(req).then(http.Response.fromStream);
-    if (res.statusCode != 207 &&
-        (res.statusCode < 200 || res.statusCode >= 300)) {
-      throw Exception('WebDAV test failed: ${res.statusCode}');
+    final client = http.Client();
+    try {
+      final res = await client.send(req).then(http.Response.fromStream);
+      if (res.statusCode != 207 &&
+          (res.statusCode < 200 || res.statusCode >= 300)) {
+        throw Exception('WebDAV test failed: ${res.statusCode}');
+      }
+    } finally {
+      client.close();
     }
   }
 
@@ -689,7 +749,9 @@ class DataSync {
     }
     final archive = await _prepareBackupArchive(
       chatService: chatService,
+      verifyPayload: false,
       includeChats: cfg.scope.includes(BackupCategory.chats),
+      hasCreations: () => _hasCreations,
       includeFiles: cfg.scope.assetRoots.isNotEmpty,
       scope: cfg.scope,
       exportSettings: () =>
@@ -756,8 +818,10 @@ class DataSync {
   /// backup rather than needing a restore path of its own.
   static Future<PreparedBackupArchive> _prepareBackupArchive({
     ChatService? chatService,
+    bool verifyPayload = true,
     required bool includeChats,
     required bool includeFiles,
+    Future<bool> Function()? hasCreations,
     BackupScope scope = const BackupScope(),
     required _BackupSettingsSource exportSettings,
     required _BackupDatabaseSource snapshotDatabase,
@@ -820,6 +884,12 @@ class DataSync {
 
       ChatDatabaseSnapshotInfo? snapshotInfo;
       var publishedDraftFiles = <String>{};
+      var publishedCreationFiles = const <String>{};
+      if (!includeChats &&
+          scope.includes(BackupCategory.creations) &&
+          hasCreations != null) {
+        includeChats = await hasCreations();
+      }
       if (includeChats) {
         final databaseFile = File(p.join(workDir.path, '_bk_kelivo.db'));
         databaseTmp = databaseFile;
@@ -832,7 +902,30 @@ class DataSync {
         );
         snapshotInfo = await snapshotDatabase(databaseFile);
         publishedDraftFiles = _publishedDraftFilesFrom(databaseFile);
-        await _sanitizeBackupDatabase(databaseFile, scope: scope);
+        final hasCreations = await _sanitizeBackupDatabase(
+          databaseFile,
+          scope: scope,
+        );
+        if (!scope.includes(BackupCategory.chats)) {
+          includeChats = hasCreations;
+          snapshotInfo = hasCreations
+              ? (
+                  schemaVersion: AppDatabase.currentSchemaVersion,
+                  conversationCount: 0,
+                  messageCount: 0,
+                )
+              : null;
+        }
+        if (hasCreations && includeFiles) {
+          final database = AppDatabase.open(file: databaseFile);
+          try {
+            publishedCreationFiles = await MediaRepository(
+              database,
+            ).referencedFiles();
+          } finally {
+            await database.close();
+          }
+        }
       }
 
       if (!includeChats && includeFiles) {
@@ -864,53 +957,40 @@ class DataSync {
       };
       final manifestPath = manifestFile.path;
       final settingsPath = settingsFile.path;
-      final databasePath = databaseTmp?.path;
+      final databasePath = includeChats ? databaseTmp!.path : null;
 
       // --- Step 2: Run CPU-heavy ZIP packing in a separate isolate ---
-      // File enumeration can fail before the worker knows the byte total.
+      // Enumeration starts before the worker knows the byte total.
       onProgress?.call(
-        const BackupProgress(
-          phase: BackupPhase.packing,
+        BackupProgress(
+          phase: includeFiles ? BackupPhase.scanning : BackupPhase.packing,
           processed: 0,
           cancellable: true,
         ),
       );
-      final packed =
-          await runBackupIsolate<
-            ({int verifiedBytes, List<String> skippedEntries}),
-            _BackupPackArgs
-          >(
-            body: _packAndVerifyInIsolate,
-            payload: _BackupPackArgs(
-              outPath: outPath,
-              manifestPath: manifestPath,
-              settingsPath: settingsPath,
-              databasePath: databasePath,
-              snapshotInfo: snapshotInfo,
-              includeChats: includeChats,
-              includeFiles: includeFiles,
-              appVersion: appVersion,
-              businessEntityRowIds: businessExport.entityRowIds,
-              scope: scope,
-              assetRootPaths: assetRootPaths,
-              publishedDraftFiles: publishedDraftFiles,
-            ),
-            cancelToken: cancelToken,
-            onProgress: onProgress,
-          );
-      // Completion warnings are data, not a throttled progress update: deliver
-      // them on the caller after the worker result has arrived.
-      if (packed.skippedEntries.isNotEmpty) {
-        onProgress?.call(
-          BackupProgress(
-            phase: BackupPhase.verifying,
-            processed: packed.verifiedBytes,
-            total: packed.verifiedBytes,
-            unit: BackupProgressUnit.bytes,
-            skippedEntries: packed.skippedEntries,
-          ),
-        );
-      }
+      final packed = await runBackupIsolate<BackupProgress, _BackupPackArgs>(
+        body: _packAndVerifyInIsolate,
+        payload: _BackupPackArgs(
+          outPath: outPath,
+          verifyPayload: verifyPayload,
+          manifestPath: manifestPath,
+          settingsPath: settingsPath,
+          databasePath: databasePath,
+          snapshotInfo: snapshotInfo,
+          includeChats: includeChats,
+          includeFiles: includeFiles,
+          appVersion: appVersion,
+          businessEntityRowIds: businessExport.entityRowIds,
+          scope: scope,
+          assetRootPaths: assetRootPaths,
+          publishedDraftFiles: publishedDraftFiles,
+          publishedCreationFiles: publishedCreationFiles,
+        ),
+        cancelToken: cancelToken,
+        onProgress: onProgress,
+      );
+      // The result also delivers any omissions after throttled worker updates.
+      if (packed.skippedEntries.isNotEmpty) onProgress?.call(packed);
 
       return (
         file: takePreparedBackupFile(outFile, cancelToken),
@@ -996,13 +1076,6 @@ class DataSync {
     BackupProgressSink? onProgress,
     BackupCancelToken? cancelToken,
   }) async {
-    await DatabaseFamilyPreserver.validateSource(sourceDatabase);
-    if (!await sourceDatabase.exists()) {
-      throw FileSystemException(
-        'Database copy does not exist',
-        sourceDatabase.path,
-      );
-    }
     final stagingDirectory = await BackupStaging.createDirectory(
       'kelivo_adopt_${const Uuid().v4()}',
     );
@@ -1010,20 +1083,8 @@ class DataSync {
       final working = File(
         p.join(stagingDirectory.path, AppDatabase.databaseFileName),
       );
-      // The whole family, not just the database: a copy taken while a write
-      // was in flight keeps its committed transactions in the journal, and
-      // opening the database without it silently discards them.
-      for (final suffix in const ['', '-wal', '-shm', '-journal']) {
-        final sidecar = File('${sourceDatabase.path}$suffix');
-        if (await FileSystemEntity.type(sidecar.path, followLinks: false) ==
-            FileSystemEntityType.file) {
-          await sidecar.copy('${working.path}$suffix');
-        }
-      }
-
-      // Replays the journal, brings an older schema forward, and validates
-      // what comes out -- the same preparation a restored backup goes through.
-      await ChatDatabaseRepository.prepareSnapshotForRestore(
+      await _prepareDatabaseFamily(
+        sourceDatabase,
         working,
         allowForwardCompatible: allowForwardCompatible,
       );
@@ -1057,6 +1118,31 @@ class DataSync {
     }
   }
 
+  static Future<ChatDatabaseSnapshotInfo> _prepareDatabaseFamily(
+    File source,
+    File working, {
+    bool allowForwardCompatible = false,
+  }) async {
+    await DatabaseFamilyPreserver.validateSource(source);
+    if (await FileSystemEntity.type(source.path, followLinks: false) !=
+        FileSystemEntityType.file) {
+      throw FileSystemException('Database copy does not exist', source.path);
+    }
+    // Copy committed WAL/journal content along with the database. Replay and
+    // any schema upgrade must only touch the private working copy.
+    for (final suffix in DatabaseFamilyPreserver.suffixes) {
+      final file = File('${source.path}$suffix');
+      if (await FileSystemEntity.type(file.path, followLinks: false) ==
+          FileSystemEntityType.file) {
+        await file.copy('${working.path}$suffix');
+      }
+    }
+    return ChatDatabaseRepository.prepareSnapshotForRestore(
+      working,
+      allowForwardCompatible: allowForwardCompatible,
+    );
+  }
+
   static Future<void> cleanupTemporaryBackupFile(File? file) async {
     if (file == null) return;
     final parent = file.parent;
@@ -1070,7 +1156,6 @@ class DataSync {
     } catch (_) {}
   }
 
-  @visibleForTesting
   static Future<void> completeLocalFileExport({
     required File exported,
     required Future<void> Function(File exported) persist,
@@ -1145,36 +1230,26 @@ class DataSync {
   static Future<void> debugCleanupPreviousBackupTempFiles(Directory tmp) =>
       BackupStaging.sweep(temporary: tmp);
 
-  static ({int verifiedBytes, List<String> skippedEntries})
-  _packAndVerifyInIsolate(BackupIsolateContext ctx, _BackupPackArgs args) {
-    final packed = _packZipSync(
-      outPath: args.outPath,
-      manifestPath: args.manifestPath,
-      settingsPath: args.settingsPath,
-      databasePath: args.databasePath,
-      snapshotInfo: args.snapshotInfo,
-      includeChats: args.includeChats,
-      includeFiles: args.includeFiles,
-      appVersion: args.appVersion,
-      businessEntityRowIds: args.businessEntityRowIds,
-      scope: args.scope,
-      assetRootPaths: args.assetRootPaths,
-      publishedDraftFiles: args.publishedDraftFiles,
-      ctx: ctx,
-    );
-    _verifyPackedBackupSync(
-      zipPath: args.outPath,
-      expectedEntries: packed.entries,
-      ctx: ctx,
-    );
-    return (
-      verifiedBytes: packed.entries.values.fold(
-        0,
-        (sum, entry) => sum + entry.bytes,
-      ),
-      skippedEntries: packed.skippedEntries,
-    );
-  }
+  static BackupProgress _packAndVerifyInIsolate(
+    BackupIsolateContext ctx,
+    _BackupPackArgs args,
+  ) => _packZipSync(
+    verifyPayload: args.verifyPayload,
+    outPath: args.outPath,
+    manifestPath: args.manifestPath,
+    settingsPath: args.settingsPath,
+    databasePath: args.databasePath,
+    snapshotInfo: args.snapshotInfo,
+    includeChats: args.includeChats,
+    includeFiles: args.includeFiles,
+    appVersion: args.appVersion,
+    businessEntityRowIds: args.businessEntityRowIds,
+    scope: args.scope,
+    assetRootPaths: args.assetRootPaths,
+    publishedDraftFiles: args.publishedDraftFiles,
+    publishedCreationFiles: args.publishedCreationFiles,
+    ctx: ctx,
+  );
 
   static int _fileSizeSync(String? path) {
     if (path == null) return 0;
@@ -1182,15 +1257,14 @@ class DataSync {
     return file.existsSync() ? file.lengthSync() : 0;
   }
 
-  static List<File> _listFilesSync(
+  static Iterable<File> _listFilesSync(
     String dirPath, {
     required bool excludeSessionTemp,
     required void Function(String path) onUnreadable,
     BackupIsolateContext? ctx,
-  }) {
+  }) sync* {
     final dir = Directory(dirPath);
-    if (!dir.existsSync()) return const [];
-    final files = <File>[];
+    if (!dir.existsSync()) return;
     final pending = [dir];
     while (pending.isNotEmpty) {
       ctx?.throwIfCancelled();
@@ -1207,7 +1281,7 @@ class DataSync {
       for (final entity in children) {
         ctx?.throwIfCancelled();
         if (entity is File) {
-          files.add(entity);
+          yield entity;
         } else if (entity is Directory) {
           // /tmp is ephemeral scratch bound to sessions/<id>/tmp. Prune it
           // before listing: guest tools can leave unreadable directories here.
@@ -1217,14 +1291,10 @@ class DataSync {
         }
       }
     }
-    return files;
   }
 
-  static ({
-    Map<String, _BackupEntryMetadata> entries,
-    List<String> skippedEntries,
-  })
-  _packZipSync({
+  static BackupProgress _packZipSync({
+    required bool verifyPayload,
     required String outPath,
     required String manifestPath,
     required String settingsPath,
@@ -1237,6 +1307,7 @@ class DataSync {
     required BackupScope scope,
     required Map<String, String> assetRootPaths,
     Set<String> publishedDraftFiles = const {},
+    Set<String> publishedCreationFiles = const {},
     BackupIsolateContext? ctx,
   }) {
     if (includeChats != (databasePath != null && snapshotInfo != null)) {
@@ -1256,48 +1327,70 @@ class DataSync {
       );
     }
 
-    final assetFiles = includeFiles
-        ? {
-            for (final name in scope.assetRoots)
-              name:
-                  _listFilesSync(
-                    assetRootPaths[name]!,
-                    excludeSessionTemp: name == 'sessions',
-                    onUnreadable: (path) => recordUnreadable(name, path),
-                    ctx: ctx,
-                  ).where((file) {
-                    if (!RegExp(
-                      r'^draft-[0-9a-f-]{36}-[0-9]+',
-                    ).hasMatch(p.basename(file.path))) {
-                      return true;
-                    }
-                    final relative = p.relative(
-                      file.path,
-                      from: p.dirname(assetRootPaths[name]!),
-                    );
-                    final uri =
-                        'kelivo-file:///${p.split(relative).map(Uri.encodeComponent).join('/')}';
-                    return publishedDraftFiles.contains(uri);
-                  }).toList(),
-          }
-        : const <String, List<File>>{};
-    var totalBytes = _fileSizeSync(settingsPath) + _fileSizeSync(databasePath);
+    final assetFiles = <String, List<File>>{};
     final fileSizes = <String, int>{};
-    for (final root in assetFiles.entries) {
-      root.value.removeWhere((file) {
-        try {
-          final size = file.lengthSync();
-          fileSizes[file.path] = size;
-          totalBytes += size;
-          return false;
-        } on FileSystemException {
-          recordUnreadable(root.key, file.path);
-          return true;
-        }
-      });
+    var totalBytes = BackupArchiveLimits.addFile(
+      0,
+      'settings.json',
+      _fileSizeSync(settingsPath),
+    );
+    if (databasePath != null) {
+      totalBytes = BackupArchiveLimits.addFile(
+        totalBytes,
+        _databaseEntryName,
+        _fileSizeSync(databasePath),
+      );
     }
-    final meter = _BackupByteMeter(
-      ctx: ctx,
+    final draftName = RegExp(r'^draft-[0-9a-f-]{36}-[0-9]+');
+    if (includeFiles) {
+      for (final name in scope.assetRoots) {
+        final root = assetRootPaths[name]!;
+        final files = assetFiles[name] = [];
+        for (final file in _listFilesSync(
+          root,
+          excludeSessionTemp: name == 'sessions',
+          onUnreadable: (path) => recordUnreadable(name, path),
+          ctx: ctx,
+        )) {
+          if (name == 'generations' &&
+              !publishedCreationFiles.contains(
+                KelivoFileUri.encodeFromAbsolute(
+                  file.path,
+                  root: p.dirname(root),
+                ),
+              )) {
+            continue;
+          }
+          if (draftName.hasMatch(p.basename(file.path))) {
+            final relative = p.relative(file.path, from: p.dirname(root));
+            final uri =
+                'kelivo-file:///${p.split(relative).map(Uri.encodeComponent).join('/')}';
+            if (!publishedDraftFiles.contains(uri)) continue;
+          }
+          try {
+            final size = file.lengthSync();
+            fileSizes[file.path] = size;
+            // This is a progress estimate. Only entries the writer can open
+            // count against the archive's limits; unreadable assets are skipped.
+            totalBytes += size;
+            files.add(file);
+          } on FileSystemException {
+            recordUnreadable(name, file.path);
+            continue;
+          }
+          ctx?.reportProgress(
+            BackupProgress(
+              phase: BackupPhase.scanning,
+              processed: fileSizes.length,
+              unit: BackupProgressUnit.items,
+            ),
+          );
+        }
+      }
+    }
+    final meter = BackupByteProgress(
+      onProgress: ctx?.reportProgress,
+      checkCancelled: ctx?.throwIfCancelled,
       phase: BackupPhase.packing,
       total: totalBytes,
     );
@@ -1339,6 +1432,9 @@ class DataSync {
         }
       }
 
+      if (entries.length + 1 > BackupArchiveLimits.entries) {
+        throw const FormatException('zip_entry_count');
+      }
       final manifestJson = _buildBackupManifestJson(
         entries: entries,
         snapshotInfo: snapshotInfo,
@@ -1349,8 +1445,12 @@ class DataSync {
         scope: scope,
         skippedEntries: skippedEntries.toList(),
       );
+      final manifestBytes = utf8.encode(manifestJson);
+      if (manifestBytes.length > BackupArchiveLimits.manifestBytes) {
+        throw const FormatException('manifest_size');
+      }
       final manifestFile = File(manifestPath)
-        ..writeAsStringSync(manifestJson, flush: true);
+        ..writeAsBytesSync(manifestBytes, flush: true);
       entries[_manifestEntryName] = writer.addFile(
         manifestFile,
         _manifestEntryName,
@@ -1359,7 +1459,27 @@ class DataSync {
         reportProgress: false,
       );
       writer.closeSync();
-      return (entries: entries, skippedEntries: skippedEntries.toList());
+      if (verifyPayload) {
+        _verifyPackedBackupSync(
+          zipPath: outPath,
+          expectedEntries: entries,
+          ctx: ctx,
+        );
+      } else {
+        writer.verifyIndex(outPath, entries[_manifestEntryName]!, ctx);
+      }
+      final completed = verifyPayload
+          ? entries.values.fold<int>(0, (sum, entry) => sum + entry.bytes)
+          : entries.length;
+      return BackupProgress(
+        phase: BackupPhase.verifying,
+        processed: completed,
+        total: completed,
+        unit: verifyPayload
+            ? BackupProgressUnit.bytes
+            : BackupProgressUnit.items,
+        skippedEntries: skippedEntries.toList(),
+      );
     } finally {
       writer.closeIfNeededSync();
     }
@@ -1371,6 +1491,17 @@ class DataSync {
     BackupIsolateContext? ctx,
   }) {
     final expectedNames = {...expectedEntries.keys, _manifestEntryName};
+    final verifyTotal = expectedEntries.values.fold<int>(
+      0,
+      (sum, metadata) => sum + metadata.bytes,
+    );
+    final meter = BackupByteProgress(
+      onProgress: ctx?.reportProgress,
+      checkCancelled: ctx?.throwIfCancelled,
+      phase: BackupPhase.verifying,
+      total: verifyTotal,
+    );
+    meter.report();
     final inputStream = InputFileStream(zipPath);
     try {
       final rawEntryNames = <String>[];
@@ -1391,16 +1522,6 @@ class DataSync {
           throw const FormatException('backup_entries');
         }
 
-        final verifyTotal = expectedEntries.values.fold<int>(
-          0,
-          (sum, metadata) => sum + metadata.bytes,
-        );
-        final meter = _BackupByteMeter(
-          ctx: ctx,
-          phase: BackupPhase.verifying,
-          total: verifyTotal,
-        );
-        meter.report();
         for (final entry in archive) {
           if (!entry.isFile) continue;
           final canonical = _zipEntryName(entry.name);
@@ -1519,10 +1640,38 @@ class DataSync {
     _extractZipSync(args.zipPath, args.extractDirPath, ctx: ctx);
   }
 
+  /// User imports can be edited archives. Hash their actual extracted bytes
+  /// while checking the ZIP CRC, then keep that inventory on the same worker.
+  static Future<_VersionedBackupInfo?> _extractUserBackupInIsolate(
+    BackupIsolateContext ctx,
+    _BackupExtractArgs args,
+  ) async {
+    final entries = <String, _BackupEntryMetadata>{};
+    _extractZipSync(
+      args.zipPath,
+      args.extractDirPath,
+      ctx: ctx,
+      extractedEntries: entries,
+    );
+    if (!File(p.join(args.extractDirPath, 'settings.json')).existsSync()) {
+      throw const FormatException('settings.json');
+    }
+    final manifest = File(p.join(args.extractDirPath, _manifestEntryName));
+    if (!manifest.existsSync()) return null;
+    return _preflightVersionedBackup(
+      manifestPath: manifest.path,
+      extractDirPath: args.extractDirPath,
+      allowUnverifiedForwardCompatible: args.allowUnverifiedForwardCompatible,
+      extractedEntries: entries,
+      ctx: ctx,
+    );
+  }
+
   static void _extractZipSync(
     String zipPath,
     String extractDirPath, {
     BackupIsolateContext? ctx,
+    Map<String, _BackupEntryMetadata>? extractedEntries,
   }) {
     final inputStream = InputFileStream(zipPath);
     try {
@@ -1532,7 +1681,7 @@ class DataSync {
         callback: (entry) => rawEntryNames.add(entry.name),
       );
       try {
-        if (rawEntryNames.length > _maxRestoreEntries) {
+        if (rawEntryNames.length > BackupArchiveLimits.entries) {
           throw const FormatException('zip_entry_count');
         }
         final seenNames = <String>{};
@@ -1557,26 +1706,26 @@ class DataSync {
         }
         _validateZipPathPrefixes(allEntryNames, archiveFiles.keys);
 
-        final settingsEntry = archiveFiles['settings.json'];
-        if (settingsEntry != null &&
-            (settingsEntry.size <= 0 ||
-                settingsEntry.size > _maxSettingsBytes)) {
-          throw const FormatException('settings_size');
+        var declaredTotalBytes = 0;
+        for (final entry in archiveFiles.entries) {
+          declaredTotalBytes = BackupArchiveLimits.addFile(
+            declaredTotalBytes,
+            entry.key,
+            entry.value.size,
+          );
         }
 
         final manifestEntry = archiveFiles[_manifestEntryName];
         if (manifestEntry != null) {
-          if (manifestEntry.size < 0 ||
-              manifestEntry.size > _maxManifestBytes) {
-            throw const FormatException('manifest_size');
-          }
           final manifestPath = p.join(extractDirPath, _manifestEntryName);
           final manifestOutput = _BoundedOutputFileStream(
             manifestPath,
             expectedBytes: manifestEntry.size,
             expectedCrc32: manifestEntry.crc32!,
-            maxEntryBytes: _maxManifestBytes,
-            budget: _ExtractionBudget(maxTotalBytes: _maxManifestBytes),
+            maxEntryBytes: BackupArchiveLimits.manifestBytes,
+            budget: _ExtractionBudget(
+              maxTotalBytes: BackupArchiveLimits.manifestBytes,
+            ),
           );
           try {
             writeZipEntryStreaming(
@@ -1592,18 +1741,8 @@ class DataSync {
           throw const FormatException('database_manifest');
         }
 
-        var declaredTotalBytes = 0;
-        for (final entry in archiveFiles.values) {
-          if (entry.size < 0 || entry.size > _maxRestoreEntryBytes) {
-            throw FormatException('zip_entry_size:${entry.name}');
-          }
-          declaredTotalBytes += entry.size;
-          if (declaredTotalBytes > _maxRestoreTotalBytes) {
-            throw const FormatException('zip_total_size');
-          }
-        }
         final extractionBudget = _ExtractionBudget(
-          maxTotalBytes: _maxRestoreTotalBytes,
+          maxTotalBytes: BackupArchiveLimits.totalBytes,
         );
         if (manifestEntry != null) {
           extractionBudget.reserve(manifestEntry.size);
@@ -1611,26 +1750,46 @@ class DataSync {
         final extractTotal = archiveFiles.entries
             .where((entry) => entry.key != _manifestEntryName)
             .fold<int>(0, (sum, entry) => sum + entry.value.size);
-        final meter = _BackupByteMeter(
-          ctx: ctx,
+        final meter = BackupByteProgress(
+          onProgress: ctx?.reportProgress,
+          checkCancelled: ctx?.throwIfCancelled,
           phase: BackupPhase.extracting,
           total: extractTotal,
         );
         meter.report();
+        final directories = {extractDirPath};
+        void ensureDirectory(Directory directory) {
+          if (directories.add(directory.path)) {
+            directory.createSync(recursive: true);
+          }
+        }
+
         for (final entry in archive) {
           final canonical = _validatedZipEntryName(entry.name);
           if (canonical == _manifestEntryName) continue;
           final parts = canonical.split('/');
           final outPath = p.joinAll([extractDirPath, ...parts]);
           if (entry.isFile) {
-            File(outPath).parent.createSync(recursive: true);
+            ensureDirectory(File(outPath).parent);
+            // Distinct ZIP names can refer to the same file on the target
+            // volume (for example NFC and NFD on APFS).
+            if (FileSystemEntity.typeSync(outPath, followLinks: false) !=
+                FileSystemEntityType.notFound) {
+              throw FormatException('duplicate_zip_entry:$canonical');
+            }
             final output = _BoundedOutputFileStream(
               outPath,
               expectedBytes: entry.size,
               expectedCrc32: entry.crc32!,
-              maxEntryBytes: _maxRestoreEntryBytes,
+              maxEntryBytes: BackupArchiveLimits.entryBytes,
               budget: extractionBudget,
               meter: meter,
+              // Preparing the SQLite database changes it; its final bytes are
+              // hashed after normalization. Legacy JSON imports need no inventory.
+              hashContents:
+                  extractedEntries != null &&
+                  manifestEntry != null &&
+                  canonical != _databaseEntryName,
             );
             try {
               writeZipEntryStreaming(
@@ -1638,7 +1797,8 @@ class DataSync {
                 output,
                 checkCancelled: ctx?.throwIfCancelled,
               );
-              output.verifyComplete();
+              final metadata = output.verifyComplete();
+              if (metadata != null) extractedEntries![canonical] = metadata;
             } finally {
               output.closeSync();
             }
@@ -1649,7 +1809,7 @@ class DataSync {
               } catch (_) {}
             }
           } else {
-            Directory(outPath).createSync(recursive: true);
+            ensureDirectory(Directory(outPath));
           }
         }
         if (extractTotal > 0 && meter.processed != extractTotal) {
@@ -2159,9 +2319,14 @@ class DataSync {
   ) async {
     final req = http.Request('DELETE', item.href);
     req.headers.addAll({..._authHeaders(cfg), ..._extraHeaders(cfg)});
-    final res = await http.Client().send(req).then(http.Response.fromStream);
-    if (res.statusCode < 200 || res.statusCode >= 300) {
-      throw Exception('Delete failed: ${res.statusCode}');
+    final client = http.Client();
+    try {
+      final res = await client.send(req).then(http.Response.fromStream);
+      if (res.statusCode < 200 || res.statusCode >= 300) {
+        throw Exception('Delete failed: ${res.statusCode}');
+      }
+    } finally {
+      client.close();
     }
   }
 
@@ -2423,7 +2588,10 @@ class DataSync {
           // Lets an older build decide whether it may restore this backup by
           // dropping what it does not know, instead of refusing outright.
           SchemaMigrations.minimumReadableManifestKey:
-              SchemaMigrations.minimumReadableSchemaVersion,
+              scope.includes(BackupCategory.creations) &&
+                  !scope.includes(BackupCategory.chats)
+              ? 6 // The first reader that distinguishes creation-only SQLite payloads.
+              : SchemaMigrations.minimumReadableSchemaVersion,
           'conversationCount': snapshotInfo.conversationCount,
           'messageCount': snapshotInfo.messageCount,
         },
@@ -2442,7 +2610,6 @@ class DataSync {
   ) => _preflightVersionedBackup(
     manifestPath: args.manifestPath,
     extractDirPath: args.extractDirPath,
-    allowEditedBackup: args.allowEditedBackup,
     allowUnverifiedForwardCompatible: args.allowUnverifiedForwardCompatible,
     ctx: ctx,
   );
@@ -2450,13 +2617,14 @@ class DataSync {
   static Future<_VersionedBackupInfo> _preflightVersionedBackup({
     required String manifestPath,
     required String extractDirPath,
-    bool allowEditedBackup = false,
     bool allowUnverifiedForwardCompatible = false,
     BackupIsolateContext? ctx,
+    Map<String, _BackupEntryMetadata>? extractedEntries,
   }) async {
+    final allowEditedBackup = extractedEntries != null;
     final manifestFile = File(manifestPath);
     if (!manifestFile.existsSync() ||
-        manifestFile.lengthSync() > _maxManifestBytes) {
+        manifestFile.lengthSync() > BackupArchiveLimits.manifestBytes) {
       throw const FormatException('manifest.json');
     }
     final decoded = jsonDecode(manifestFile.readAsStringSync());
@@ -2466,6 +2634,12 @@ class DataSync {
     final manifest = decoded.cast<String, dynamic>();
     if (manifest['format'] != _backupFormat ||
         !_acceptsArchiveFormat(manifest)) {
+      final version = manifest['formatVersion'];
+      if (manifest['format'] == _backupFormat &&
+          version is int &&
+          version > _backupFormatVersion) {
+        throw const BackupArchiveTooNew();
+      }
       throw const FormatException('manifest_version');
     }
     final payloadKind = manifest['payloadKind'];
@@ -2484,23 +2658,41 @@ class DataSync {
       final declaredScope = manifest['scope'];
       if (declaredScope is! Map ||
           BackupCategory.values.any(
-            (category) => declaredScope[category.name] is! bool,
+            (category) =>
+                declaredScope[category.name] is! bool &&
+                (category != BackupCategory.creations ||
+                    declaredScope.containsKey(category.name)),
           )) {
         throw const FormatException('manifest_scope');
       }
     }
-    final scope = manifest.containsKey('scope')
-        ? BackupScope.fromJson(manifest['scope'])
-        : const BackupScope(excluded: {BackupCategory.environmentVariables});
+    final declaration = manifest['scope'];
+    final scope =
+        (manifest.containsKey('scope')
+                ? BackupScope.fromJson(declaration)
+                : const BackupScope(
+                    excluded: {BackupCategory.environmentVariables},
+                  ))
+            .withCategory(
+              BackupCategory.creations,
+              declaration is Map && declaration['creations'] == true,
+            );
 
     // A user may edit the database or add/remove attachments before repacking.
     // ZIP extraction verifies the repacked bytes. Rebuild the manifest from
     // those files instead of treating the original export's inventory as truth.
     // The new hashes still bind the payload throughout staging and cutover.
     final files = <String, File>{};
-    for (final entity in Directory(
+    ctx?.reportProgress(
+      const BackupProgress(
+        phase: BackupPhase.scanning,
+        processed: 0,
+        unit: BackupProgressUnit.items,
+      ),
+    );
+    await for (final entity in Directory(
       extractDirPath,
-    ).listSync(recursive: true, followLinks: false)) {
+    ).list(recursive: true, followLinks: false)) {
       ctx?.throwIfCancelled();
       if (entity is! File) continue;
       final name = p
@@ -2516,6 +2708,13 @@ class DataSync {
         continue;
       }
       files[name] = entity;
+      ctx?.reportProgress(
+        BackupProgress(
+          phase: BackupPhase.scanning,
+          processed: files.length,
+          unit: BackupProgressUnit.items,
+        ),
+      );
     }
     if (!files.containsKey('settings.json')) {
       throw const FormatException('settings.json');
@@ -2567,53 +2766,66 @@ class DataSync {
     // fields this one has never heard of.
     _stripUnknownManifestKeys(manifest);
 
-    final validateTotal = files.values.fold<int>(
-      0,
-      (sum, file) => sum + file.lengthSync(),
-    );
-    final meter = _BackupByteMeter(
-      ctx: ctx,
-      phase: BackupPhase.validating,
-      total: validateTotal,
-    );
-    meter.report();
     final entries = <String, _BackupEntryMetadata>{};
+    final toHash = <String, File>{};
     for (final entry in files.entries) {
       ctx?.throwIfCancelled();
-      final file = entry.value;
-      final bytes = file.lengthSync();
-      entries[entry.key] = (
-        bytes: bytes,
-        sha256: _sha256FileSync(file, ctx: ctx),
+      if (extractedEntries != null && entry.key == _databaseEntryName) continue;
+      final known = extractedEntries?[entry.key];
+      if (known != null) {
+        entries[entry.key] = known;
+      } else {
+        // Directory enumeration uses the target filesystem's spelling, which
+        // can differ from the ZIP on a case- or normalization-insensitive disk.
+        toHash[entry.key] = entry.value;
+      }
+    }
+    if (toHash.isNotEmpty) {
+      final validateTotal = toHash.values.fold<int>(
+        0,
+        (sum, file) => sum + file.lengthSync(),
       );
-      if (!allowEditedBackup) {
+      final meter = BackupByteProgress(
+        onProgress: ctx?.reportProgress,
+        checkCancelled: ctx?.throwIfCancelled,
+        phase: BackupPhase.validating,
+        total: validateTotal,
+      );
+      meter.report();
+      for (final entry in toHash.entries) {
+        ctx?.throwIfCancelled();
+        final actual = digestBackupFile(
+          entry.value,
+          checkCancelled: ctx?.throwIfCancelled,
+          onBytes: (n) => meter.add(n, detail: entry.key),
+        );
+        entries[entry.key] = actual;
+        if (allowEditedBackup) continue;
         final original = (originalEntries as Map)[entry.key];
         if (original is! Map) {
           throw FormatException('manifest_entry_metadata:${entry.key}');
         }
-        if (original['bytes'] != bytes) {
+        if (original['bytes'] != actual.bytes) {
           throw FormatException('manifest_entry_size:${entry.key}');
         }
-        if (original['sha256'] != entries[entry.key]!.sha256) {
+        if (original['sha256'] != actual.sha256) {
           throw FormatException('manifest_entry_hash:${entry.key}');
         }
       }
-      meter.add(bytes, detail: entry.key);
     }
-
-    ctx?.reportProgress(
-      const BackupProgress(
-        phase: BackupPhase.validating,
-        processed: 0,
-        cancellable: true,
-      ),
-    );
 
     ChatDatabaseSnapshotInfo? validatedDatabase;
     final rawDatabase = manifest['database'];
     if (payloadKind == 'sqlite') {
+      ctx?.reportProgress(
+        const BackupProgress(
+          phase: BackupPhase.checkingDatabase,
+          processed: 0,
+          cancellable: true,
+        ),
+      );
       if (!includeChats ||
-          !entries.containsKey(_databaseEntryName) ||
+          !files.containsKey(_databaseEntryName) ||
           rawDatabase is! Map) {
         throw const FormatException('manifest_database');
       }
@@ -2668,13 +2880,24 @@ class DataSync {
       // database's actual counts for the subsequent staging checks.
       database['conversationCount'] = databaseInfo.conversationCount;
       database['messageCount'] = databaseInfo.messageCount;
+      final dbBytes = databaseFile.lengthSync();
+      final dbMeter = BackupByteProgress(
+        onProgress: ctx?.reportProgress,
+        checkCancelled: ctx?.throwIfCancelled,
+        phase: BackupPhase.validating,
+        total: dbBytes,
+      )..report();
       entries[_databaseEntryName] = (
-        bytes: databaseFile.lengthSync(),
-        sha256: _sha256FileSync(databaseFile, ctx: ctx),
+        bytes: dbBytes,
+        sha256: digestBackupFile(
+          databaseFile,
+          checkCancelled: ctx?.throwIfCancelled,
+          onBytes: dbMeter.add,
+        ).sha256,
       );
     } else if (payloadKind == 'settings-only') {
       if (includeChats ||
-          entries.containsKey(_databaseEntryName) ||
+          files.containsKey(_databaseEntryName) ||
           rawDatabase != null) {
         throw const FormatException('manifest_database');
       }
@@ -2688,7 +2911,7 @@ class DataSync {
         name: {'bytes': entries[name]!.bytes, 'sha256': entries[name]!.sha256},
     };
     final normalizedManifestBytes = utf8.encode(jsonEncode(manifest));
-    if (normalizedManifestBytes.length > _maxManifestBytes) {
+    if (normalizedManifestBytes.length > BackupArchiveLimits.manifestBytes) {
       throw const FormatException('manifest_size');
     }
     final normalizedManifestSha256 = sha256
@@ -2757,7 +2980,7 @@ class DataSync {
     final file = File(path);
     if (!file.existsSync()) throw const FormatException('settings.json');
     final length = file.lengthSync();
-    if (length <= 0 || length > _maxSettingsBytes) {
+    if (length <= 0 || length > BackupArchiveLimits.settingsBytes) {
       throw const FormatException('settings_size');
     }
     final decoded = jsonDecode(file.readAsStringSync());
@@ -2767,27 +2990,114 @@ class DataSync {
     return decoded.cast<String, dynamic>();
   }
 
-  static String _sha256FileSync(File file, {BackupIsolateContext? ctx}) {
-    final digestSink = _DigestOutputSink();
-    final hashSink = sha256.startChunkedConversion(digestSink);
-    final input = file.openSync();
-    final buffer = Uint8List(1024 * 1024);
+  Future<void> _restoreCreations(
+    Directory payload, {
+    required bool includeDatabase,
+    required bool overwrite,
+    required bool restoreFiles,
+    BackupMergeReport? chatMerge,
+  }) async {
+    final snapshot = includeDatabase
+        ? AppDatabase.open(file: File(p.join(payload.path, _databaseEntryName)))
+        : null;
     try {
-      while (true) {
-        ctx?.throwIfCancelled();
-        final read = input.readIntoSync(buffer);
-        if (read == 0) break;
-        hashSink.add(Uint8List.sublistView(buffer, 0, read));
+      final incoming = snapshot == null ? null : MediaRepository(snapshot);
+      if (await incoming?.hasCreations != true &&
+          (!overwrite || !await _hasCreations)) {
+        return;
       }
-      hashSink.close();
+      await chatService.init();
+      final live = chatService.chatRepositoryOrNull!.mediaRepository;
+      final wanted = restoreFiles
+          ? await incoming?.referencedFiles() ?? const <String>{}
+          : const <String>{};
+      await AttachmentFileLock.synchronized(() async {
+        final previous = overwrite && restoreFiles
+            ? await live.referencedFiles()
+            : const <String>{};
+        final content = await AppDirectories.getContentDirectory();
+        final relocated = !overwrite && incoming != null
+            ? await live.existingPathsForMerge(incoming)
+            : <String, String>{};
+        final installed = <File>[];
+        final nonce = const Uuid().v4();
+        try {
+          for (final uri in wanted) {
+            final parts = _creationPathSegments(uri);
+            if (parts == null) continue;
+            final source = File(p.joinAll([payload.path, ...parts]));
+            if (!await source.exists()) continue;
+            final destination = relocated[uri] ?? uri;
+            final targetParts = _creationPathSegments(destination);
+            if (targetParts == null) {
+              throw const FormatException('creation_path');
+            }
+            var target = File(p.joinAll([content.path, ...targetParts]));
+            if (await FileSystemEntity.type(target.path, followLinks: false) !=
+                FileSystemEntityType.notFound) {
+              if (!overwrite) continue;
+              // Keep the old record's file readable until the new SQLite
+              // transaction is durable, even if both backups share a batch ID.
+              target = File(
+                p.join(
+                  target.parent.path,
+                  'restored-$nonce-${p.basename(target.path)}',
+                ),
+              );
+              relocated[uri] = KelivoFileUri.encodeFromAbsolute(
+                target.path,
+                root: content.path,
+              )!;
+            }
+            final partial = File('${target.path}.$nonce.part');
+            try {
+              await _copyRestoredFile(source, partial);
+              final output = await partial.open(mode: FileMode.append);
+              try {
+                await output.flush();
+              } finally {
+                await output.close();
+              }
+              installed.add(await partial.rename(target.path));
+            } finally {
+              await _deleteFileQuietly(partial);
+            }
+          }
+          await live.importFrom(
+            incoming,
+            overwrite: overwrite,
+            restoredPaths: relocated,
+            remappedConversations:
+                chatMerge?.remappedConversationIds ?? const {},
+            mergedMessages: chatMerge?.mergedMessageIds,
+          );
+        } catch (_) {
+          for (final file in installed) {
+            await _deleteFileQuietly(file);
+          }
+          rethrow;
+        }
+        for (final uri in previous) {
+          if (wanted.contains(uri) && !relocated.containsKey(uri)) continue;
+          final parts = _creationPathSegments(uri);
+          if (parts != null) {
+            await _deleteFileQuietly(File(p.joinAll([content.path, ...parts])));
+          }
+        }
+      });
+      // Restoring may relocate a published file to avoid replacing a live one.
+      // Resolve saved chat links after the media transaction and file lock.
+      await chatService.runAssetReferenceMaintenance();
     } finally {
-      input.closeSync();
+      await snapshot?.close();
     }
-    final digest = digestSink.digest;
-    if (digest == null) {
-      throw StateError('sha256');
-    }
-    return digest.toString();
+  }
+
+  static List<String>? _creationPathSegments(String uri) {
+    final parts = KelivoFileUri.decodeToSegments(uri);
+    return parts != null && parts.length >= 3 && parts.first == 'generations'
+        ? parts
+        : null;
   }
 
   Future<Directory> _liveAssetRoot(String name) async {
@@ -3350,20 +3660,55 @@ class DataSync {
     );
   }
 
-  static Future<void> _sanitizeBackupDatabase(
+  static Future<bool> _sanitizeBackupDatabase(
     File file, {
     BackupScope scope = const BackupScope(),
   }) async {
+    if (!scope.includes(BackupCategory.chats)) {
+      return _retainOnlyCreations(file);
+    }
     final database = AppDatabase.open(file: file);
+    final bool hasCreations;
     try {
       await BackupPortability.sanitizeDatabase(database, scope: scope);
-      for (final sql in MessageTimelineIndex.discardStatements) {
-        await database.customStatement(sql);
-      }
+      hasCreations =
+          scope.includes(BackupCategory.creations) &&
+          await MediaRepository(database).hasCreations;
+      // sanitizeDatabase enabled secure_delete. ZIP compresses the cleared
+      // index pages without another VACUUM of the snapshot.
+      await database.transaction(() async {
+        for (final sql in const [
+          ...MessageTimelineIndex.discardStatements,
+          ...MessageSearchIndex.discardStatements,
+        ]) {
+          await database.customStatement(sql);
+        }
+      });
     } finally {
       await database.close();
     }
     await ChatDatabaseRepository.normalizeSnapshotJournal(file);
+    return hasCreations;
+  }
+
+  static Future<bool> _retainOnlyCreations(File snapshot) async {
+    final source = AppDatabase.open(file: snapshot);
+    final cleanFile = File('${snapshot.path}.creations');
+    try {
+      final sourceMedia = MediaRepository(source);
+      if (!await sourceMedia.hasCreations) return false;
+      final clean = AppDatabase.open(file: cleanFile);
+      try {
+        await MediaRepository(clean).importFrom(sourceMedia, overwrite: false);
+      } finally {
+        await clean.close();
+      }
+    } finally {
+      await source.close();
+    }
+    await ChatDatabaseRepository.normalizeSnapshotJournal(cleanFile);
+    await cleanFile.rename(snapshot.path);
+    return true;
   }
 
   /// Reads a backup file's manifest and reports what restoring it would mean.
@@ -3385,7 +3730,9 @@ class DataSync {
         final archive = ZipDecoder().decodeStream(inputStream);
         for (final entry in archive.files) {
           if (_zipEntryName(entry.name) != _manifestEntryName) continue;
-          if (!entry.isFile || entry.size > _maxManifestBytes) return null;
+          if (!entry.isFile || entry.size > BackupArchiveLimits.manifestBytes) {
+            return null;
+          }
           final decoded = jsonDecode(utf8.decode(entry.readBytes()!));
           if (decoded is Map<String, dynamic>) manifest = decoded;
           break;
@@ -3432,47 +3779,23 @@ class DataSync {
       if (cancelToken?.isCancelled == true) {
         throw const BackupCancelledException();
       }
-      await runBackupIsolate<void, _BackupExtractArgs>(
-        body: _extractZipInIsolate,
-        payload: _BackupExtractArgs(
-          zipPath: file.path,
-          extractDirPath: extractDir.path,
-        ),
-        cancelToken: cancelToken,
-        onProgress: onProgress,
-      );
+      final versionedBackup =
+          await runBackupIsolate<_VersionedBackupInfo?, _BackupExtractArgs>(
+            body: _extractUserBackupInIsolate,
+            payload: _BackupExtractArgs(
+              zipPath: file.path,
+              extractDirPath: extractDir.path,
+              allowUnverifiedForwardCompatible:
+                  allowUnverifiedForwardCompatible,
+            ),
+            cancelToken: cancelToken,
+            onProgress: onProgress,
+          );
 
-      final manifestFile = File(p.join(extractDir.path, _manifestEntryName));
       final restorePayloadDirectory = extractDir;
       final settingsFile = File(p.join(extractDir.path, 'settings.json'));
       final chatsFile = File(p.join(extractDir.path, 'chats.json'));
-      if (!await settingsFile.exists()) {
-        throw const FormatException('settings.json');
-      }
-      final _VersionedBackupInfo? versionedBackup;
-      if (await manifestFile.exists()) {
-        if (cancelToken?.isCancelled == true) {
-          throw const BackupCancelledException();
-        }
-        versionedBackup =
-            await runBackupIsolate<_VersionedBackupInfo, _BackupPreflightArgs>(
-              body: _preflightVersionedBackupInIsolate,
-              payload: _BackupPreflightArgs(
-                manifestPath: manifestFile.path,
-                extractDirPath: extractDir.path,
-                allowEditedBackup: true,
-                allowUnverifiedForwardCompatible:
-                    allowUnverifiedForwardCompatible,
-              ),
-              cancelToken: cancelToken,
-              onProgress: onProgress,
-            );
-      } else {
-        versionedBackup = null;
-      }
-      if (cancelToken?.isCancelled == true) {
-        throw const BackupCancelledException();
-      }
+      cancelToken?.throwIfCancelled();
       final settings = await runBackupIsolate<Map<String, dynamic>, String>(
         body: _readSettingsJsonInIsolate,
         payload: settingsFile.path,
@@ -3483,6 +3806,7 @@ class DataSync {
         versionedBackup?.scope ??
             BackupScope(
               excluded: {
+                BackupCategory.creations,
                 if (!settings.containsKey('environment_variables_v1'))
                   BackupCategory.environmentVariables,
               },
@@ -3525,6 +3849,10 @@ class DataSync {
         final restoreChats =
             scope.includes(BackupCategory.chats) && includeChats;
         final restoreFiles = selectedAssetRoots.isNotEmpty;
+        final restoreCreations = scope.includes(BackupCategory.creations);
+        final ordinaryAssetRoots = selectedAssetRoots.difference({
+          'generations',
+        });
         // Validate selected business data before changing any live files or chats.
         BusinessSettingsRouter.normalizeAndRoute(
           settings,
@@ -3540,8 +3868,16 @@ class DataSync {
               // skill/workspace directories together with their business rows.
               await _restoreAssetDirectories(
                 extractDir,
-                assetRoots: selectedAssetRoots,
+                assetRoots: ordinaryAssetRoots,
                 overwriteRoots: const {'skills', 'workspaces'},
+              );
+            }
+            if (restoreCreations) {
+              await _restoreCreations(
+                extractDir,
+                includeDatabase: includeChats,
+                overwrite: true,
+                restoreFiles: selectedAssetRoots.contains('generations'),
               );
             }
             await _runLiveBusinessRestore(
@@ -3608,7 +3944,15 @@ class DataSync {
           if (restoreFiles) {
             await _restoreAssetDirectories(
               extractDir,
-              assetRoots: selectedAssetRoots,
+              assetRoots: ordinaryAssetRoots,
+            );
+          }
+          if (restoreCreations) {
+            await _restoreCreations(
+              extractDir,
+              includeDatabase: includeChats,
+              overwrite: false,
+              restoreFiles: selectedAssetRoots.contains('generations'),
             );
           }
           await _runLiveBusinessRestore(pendingBusinessRestore);
@@ -3701,11 +4045,21 @@ class DataSync {
           // Merge mode: Only copy non-existing files
           await _restoreAssetDirectories(
             restorePayloadDirectory,
-            assetRoots: selectedAssetRoots,
+            assetRoots: selectedAssetRoots.difference({'generations'}),
             remappedConversationIds:
                 _lastMergeReport?.remappedConversationIds ?? const {},
           );
         }
+      }
+      if (versionedBackup?.includeChats == true &&
+          scope.includes(BackupCategory.creations)) {
+        await _restoreCreations(
+          extractDir,
+          includeDatabase: true,
+          overwrite: false,
+          chatMerge: _lastMergeReport,
+          restoreFiles: selectedAssetRoots.contains('generations'),
+        );
       }
       // Legacy chats.json decodes before assets exist. After files land,
       // directed-remap old absolute roots onto restored managed relatives,
@@ -3808,6 +4162,10 @@ class DataSync {
                 );
               }
             }
+            // The merged replies bring their usage into the statistics.
+            await (await chatService.usageLedger()).backfillFromMessages(
+              mergedConvIds,
+            );
             // §6.7: restored history must not re-trigger background extraction,
             // and injection hashes must clear so the next request self-heals.
             await businessRepository.applyPostMergeMemoryConversationState(
@@ -3855,13 +4213,25 @@ class _BoundedOutputFileStream extends OutputFileStream {
     required this.maxEntryBytes,
     required this.budget,
     this.meter,
-  }) : super.withFileHandle(FileHandle(path, mode: FileAccess.write));
+    bool hashContents = false,
+  }) : _digest = hashContents ? _DigestOutputSink() : null,
+       super.withFileHandle(
+         FileHandle(path, mode: FileAccess.write),
+         bufferSize: expectedBytes.clamp(
+           1,
+           OutputFileStream.kDefaultBufferSize,
+         ),
+       );
 
   final int expectedBytes;
   final int expectedCrc32;
   final int maxEntryBytes;
   final _ExtractionBudget budget;
-  final _BackupByteMeter? meter;
+  final BackupByteProgress? meter;
+  final _DigestOutputSink? _digest;
+  late final ByteConversionSink? _hash = _digest == null
+      ? null
+      : sha256.startChunkedConversion(_digest);
   int _entryBytes = 0;
   int _crc32 = 0;
 
@@ -3879,6 +4249,7 @@ class _BoundedOutputFileStream extends OutputFileStream {
   @override
   void writeByte(int value) {
     _reserve(1);
+    _hash?.add([value]);
     _crc32 = getCrc32([value], _crc32);
     super.writeByte(value);
   }
@@ -3895,6 +4266,7 @@ class _BoundedOutputFileStream extends OutputFileStream {
         : bytes is Uint8List
         ? Uint8List.sublistView(bytes, 0, writeLength)
         : bytes.sublist(0, writeLength);
+    _hash?.add(chunk);
     _crc32 = getCrc32(chunk, _crc32);
     super.writeBytes(bytes, length: writeLength);
   }
@@ -3903,7 +4275,7 @@ class _BoundedOutputFileStream extends OutputFileStream {
   void writeStream(InputStream stream) {
     const chunkSize = 1024 * 1024;
     while (!stream.isEOS) {
-      meter?.ctx?.throwIfCancelled();
+      meter?.checkCancelled?.call();
       final readSize = stream.length < chunkSize ? stream.length : chunkSize;
       final bytes = stream.readBytes(readSize).toUint8List();
       if (bytes.isEmpty) break;
@@ -3911,13 +4283,16 @@ class _BoundedOutputFileStream extends OutputFileStream {
     }
   }
 
-  void verifyComplete() {
+  _BackupEntryMetadata? verifyComplete() {
     if (_entryBytes != expectedBytes) {
       throw const FormatException('zip_entry_size');
     }
     if (_crc32 != expectedCrc32) {
       throw const FormatException('zip_entry_crc');
     }
+    if (_digest == null) return null;
+    _hash!.close();
+    return (bytes: _entryBytes, sha256: _digest.digest!.toString());
   }
 }
 
@@ -3925,10 +4300,12 @@ class _BackupExtractArgs {
   const _BackupExtractArgs({
     required this.zipPath,
     required this.extractDirPath,
+    this.allowUnverifiedForwardCompatible = false,
   });
 
   final String zipPath;
   final String extractDirPath;
+  final bool allowUnverifiedForwardCompatible;
 }
 
 class _LegacyChatParseArgs {
@@ -3947,13 +4324,11 @@ class _BackupPreflightArgs {
   const _BackupPreflightArgs({
     required this.manifestPath,
     required this.extractDirPath,
-    this.allowEditedBackup = false,
     this.allowUnverifiedForwardCompatible = false,
   });
 
   final String manifestPath;
   final String extractDirPath;
-  final bool allowEditedBackup;
 
   /// Set only after the user has been told the backup comes from a newer
   /// version that made no compatibility promise, and chose to continue.
@@ -3963,6 +4338,7 @@ class _BackupPreflightArgs {
 class _BackupPackArgs {
   const _BackupPackArgs({
     required this.outPath,
+    required this.verifyPayload,
     required this.manifestPath,
     required this.settingsPath,
     required this.databasePath,
@@ -3974,9 +4350,11 @@ class _BackupPackArgs {
     required this.scope,
     required this.assetRootPaths,
     this.publishedDraftFiles = const {},
+    this.publishedCreationFiles = const {},
   });
 
   final String outPath;
+  final bool verifyPayload;
   final String manifestPath;
   final String settingsPath;
   final String? databasePath;
@@ -3988,43 +4366,7 @@ class _BackupPackArgs {
   final BackupScope scope;
   final Map<String, String> assetRootPaths;
   final Set<String> publishedDraftFiles;
-}
-
-class _BackupByteMeter {
-  _BackupByteMeter({
-    required this.ctx,
-    required this.phase,
-    required this.total,
-  });
-
-  final BackupIsolateContext? ctx;
-  final BackupPhase phase;
-  int total;
-  var processed = 0;
-
-  void add(int bytes, {String? detail}) {
-    processed += bytes;
-    report(detail: detail);
-  }
-
-  void skipUnreadBytes(int bytes) {
-    total -= bytes.clamp(0, (total - processed).clamp(0, total));
-    report();
-  }
-
-  void report({String? detail}) {
-    ctx?.throwIfCancelled();
-    ctx?.reportProgress(
-      BackupProgress(
-        phase: phase,
-        processed: processed,
-        total: total,
-        unit: BackupProgressUnit.bytes,
-        detail: detail,
-        cancellable: true,
-      ),
-    );
-  }
+  final Set<String> publishedCreationFiles;
 }
 
 // Keep source failures distinct from ZIP destination failures (e.g. disk full).
@@ -4085,7 +4427,7 @@ class _StreamingZipWriter {
     _output = OutputFileStream.withFileHandle(_handle);
   }
 
-  final _BackupByteMeter? meter;
+  final BackupByteProgress? meter;
 
   static const int _localFileHeaderSignature = 0x04034b50;
   static const int _centralDirectoryHeaderSignature = 0x02014b50;
@@ -4096,15 +4438,53 @@ class _StreamingZipWriter {
   static const int _versionNeeded = 45;
   static const int _utf8Flag = 1 << 11;
   static const int _dataDescriptorFlag = 1 << 3;
+  static const int _storeMethod = 0;
   static const int _deflateMethod = 8;
+  static const _compressedExtensions = {
+    '.jpg',
+    '.jpeg',
+    '.png',
+    '.webp',
+    '.gif',
+    '.avif',
+    '.heic',
+    '.heif',
+    '.mp4',
+    '.m4v',
+    '.mov',
+    '.mkv',
+    '.webm',
+    '.mp3',
+    '.aac',
+    '.m4a',
+    '.ogg',
+    '.opus',
+    '.flac',
+    '.zip',
+    '.gz',
+    '.tgz',
+    '.bz2',
+    '.xz',
+    '.zst',
+    '.7z',
+    '.rar',
+    '.docx',
+    '.xlsx',
+    '.pptx',
+    '.epub',
+    '.apk',
+    '.woff2',
+  };
   static const int _maxZip32 = 0xffffffff;
   static const int _chunkSize = 1024 * 1024;
 
   final _BackupOutputHandle _handle;
+  final _buffer = Uint8List(_chunkSize);
   late OutputFileStream _output;
   int _outputStart = 0;
   int get _position => _outputStart + _output.length;
   final List<_StreamingZipEntry> _entries = <_StreamingZipEntry>[];
+  int _uncompressedBytes = 0;
   bool _closed = false;
 
   _BackupEntryMetadata addFile(
@@ -4133,23 +4513,36 @@ class _StreamingZipWriter {
     final input = _readBackupSource(file.openSync);
     try {
       final size = _readBackupSource(input.lengthSync);
+      BackupArchiveLimits.addFile(_uncompressedBytes, entryName, size);
       // Deflate can grow incompressible input; reserve ZIP64 before overflow.
       final usesZip64Entry = size > _maxZip32 - (16 * 1024 * 1024);
+      final method =
+          _compressedExtensions.contains(p.extension(entryName).toLowerCase())
+          ? _storeMethod
+          : _deflateMethod;
       _writeLocalHeader(
+        method: method,
         nameBytes: nameBytes,
         modTime: modTime,
         modDate: modDate,
         usesZip64: usesZip64Entry,
       );
-      final written = _writeDeflatedFile(
+      final written = _writeFile(
         input,
         entryName,
+        method: method,
         reportProgress: reportProgress,
+      );
+      _uncompressedBytes = BackupArchiveLimits.addFile(
+        _uncompressedBytes,
+        entryName,
+        written.uncompressedSize,
       );
       _writeDataDescriptor(written, usesZip64: usesZip64Entry);
 
       _entries.add(
         _StreamingZipEntry(
+          method: method,
           nameBytes: nameBytes,
           modTime: modTime,
           modDate: modDate,
@@ -4188,6 +4581,70 @@ class _StreamingZipWriter {
     _closed = true;
   }
 
+  // Ordinary exports have already hashed every source chunk. Read the ZIP
+  // headers and the generated manifest back; restore checks each payload CRC.
+  void verifyIndex(
+    String path,
+    _BackupEntryMetadata manifest,
+    BackupIsolateContext? ctx,
+  ) {
+    void report(int done) => ctx?.reportProgress(
+      BackupProgress(
+        phase: BackupPhase.verifying,
+        processed: done,
+        total: _entries.length,
+        unit: BackupProgressUnit.items,
+      ),
+    );
+    report(0);
+    final input = InputFileStream(path);
+    try {
+      if (input.totalLength != _position) {
+        throw const FormatException('backup_entries');
+      }
+      final directory = ZipDirectory()..read(input);
+      if (directory.fileHeaders.length != _entries.length ||
+          directory.totalCentralDirectoryEntries != _entries.length) {
+        throw const FormatException('backup_entries');
+      }
+      for (var i = 0; i < _entries.length; i++) {
+        ctx?.throwIfCancelled();
+        final header = directory.fileHeaders[i];
+        final expected = _entries[i];
+        final name = utf8.decode(expected.nameBytes);
+        if (header.filename != name ||
+            header.file?.filename != name ||
+            header.localHeaderOffset != expected.localHeaderOffset ||
+            header.compressionMethod != expected.method ||
+            header.crc32 != expected.crc32 ||
+            header.file?.crc32 != expected.crc32 ||
+            header.compressedSize != expected.compressedSize ||
+            header.uncompressedSize != expected.uncompressedSize) {
+          throw FormatException('backup_entry_metadata:$name');
+        }
+        if (name == DataSync._manifestEntryName) {
+          final digest = _NullDigestOutputStream();
+          try {
+            writeZipEntryStreaming(
+              ArchiveFile.file(name, manifest.bytes, header.file!),
+              digest,
+              checkCancelled: ctx?.throwIfCancelled,
+            );
+            if (digest.bytesWritten != manifest.bytes ||
+                digest.closeAndDigest() != manifest.sha256) {
+              throw FormatException('manifest_entry_hash:$name');
+            }
+          } finally {
+            digest.closeSync();
+          }
+        }
+        report(i + 1);
+      }
+    } finally {
+      input.closeSync();
+    }
+  }
+
   void closeIfNeededSync() {
     if (!_closed) {
       try {
@@ -4200,6 +4657,7 @@ class _StreamingZipWriter {
   }
 
   void _writeLocalHeader({
+    required int method,
     required List<int> nameBytes,
     required int modTime,
     required int modDate,
@@ -4208,7 +4666,7 @@ class _StreamingZipWriter {
     _output.writeUint32(_localFileHeaderSignature);
     _output.writeUint16(_versionNeeded);
     _output.writeUint16(_utf8Flag | _dataDescriptorFlag);
-    _output.writeUint16(_deflateMethod);
+    _output.writeUint16(method);
     _output.writeUint16(modTime);
     _output.writeUint16(modDate);
     _output.writeUint32(0);
@@ -4226,20 +4684,20 @@ class _StreamingZipWriter {
     }
   }
 
-  _StreamingZipWrittenFile _writeDeflatedFile(
+  _StreamingZipWrittenFile _writeFile(
     RandomAccessFile raf,
     String entryName, {
+    required int method,
     required bool reportProgress,
   }) {
     final compressedSink = _CountingOutputSink(_output);
-    final inputSink = ZLibCodec(
-      level: ZLibOption.defaultLevel,
-      raw: true,
-    ).encoder.startChunkedConversion(compressedSink);
+    final Sink<List<int>> inputSink = method == _storeMethod
+        ? compressedSink
+        : ZLibCodec(raw: true).encoder.startChunkedConversion(compressedSink);
     final digestSink = _DigestOutputSink();
     final hashSink = sha256.startChunkedConversion(digestSink);
 
-    final buffer = Uint8List(_chunkSize);
+    final buffer = _buffer;
     var crc32 = 0;
     var uncompressedSize = 0;
     try {
@@ -4254,7 +4712,7 @@ class _StreamingZipWriter {
         if (reportProgress) {
           meter?.add(read, detail: entryName);
         } else {
-          meter?.ctx?.throwIfCancelled();
+          meter?.checkCancelled?.call();
         }
       }
     } finally {
@@ -4287,14 +4745,14 @@ class _StreamingZipWriter {
 
   void _writeCentralDirectoryHeader(_StreamingZipEntry entry) {
     final usesZip64 =
-        entry.compressedSize > _maxZip32 ||
-        entry.uncompressedSize > _maxZip32 ||
-        entry.localHeaderOffset > _maxZip32;
+        entry.compressedSize >= _maxZip32 ||
+        entry.uncompressedSize >= _maxZip32 ||
+        entry.localHeaderOffset >= _maxZip32;
     _output.writeUint32(_centralDirectoryHeaderSignature);
     _output.writeUint16(_versionNeeded);
     _output.writeUint16(_versionNeeded);
     _output.writeUint16(_utf8Flag | _dataDescriptorFlag);
-    _output.writeUint16(_deflateMethod);
+    _output.writeUint16(entry.method);
     _output.writeUint16(entry.modTime);
     _output.writeUint16(entry.modDate);
     _output.writeUint32(entry.crc32);
@@ -4543,6 +5001,7 @@ class _DigestOutputSink implements Sink<Digest> {
 
 class _StreamingZipEntry {
   const _StreamingZipEntry({
+    required this.method,
     required this.nameBytes,
     required this.modTime,
     required this.modDate,
@@ -4553,6 +5012,7 @@ class _StreamingZipEntry {
     required this.mode,
   });
 
+  final int method;
   final List<int> nameBytes;
   final int modTime;
   final int modDate;

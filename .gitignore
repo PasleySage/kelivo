@@ -92,3 +92,4 @@ deploy/*.md
 
 # build junk that got tracked historically
 /android/build/
+/.artideck/

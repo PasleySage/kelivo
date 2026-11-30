@@ -149,3 +149,9 @@ Single-context: root `CONTEXT.md` plus `docs/adr/` — neither exists yet, proce
 `deploy/` is untracked, so every guardrail above travels with this machine, not
 with the repo. On a fresh clone: `deploy/install_hooks.ps1` for the hook, then
 `deploy/check-tools.ps1` for the script hygiene checks.
+## Message search index
+
+`message_search_fts` is a derived index tokenized on the SQLite worker by
+`kelivo_search_text`. `AppDatabase.open` registers it; a test that searches an
+in-memory database must pass `setup: AppDatabase.installSearchFunctions` to
+`NativeDatabase.memory`, as `test/support/business_test_harness.dart` does.

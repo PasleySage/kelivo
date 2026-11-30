@@ -15,11 +15,13 @@ class DesktopSelectOption<T> {
     required this.value,
     required this.label,
     this.subtitle,
+    this.icon,
   });
 
   final T value;
   final String label;
   final String? subtitle;
+  final IconData? icon;
 }
 
 bool _optionHasSubtitle<T>(DesktopSelectOption<T> option) {
@@ -38,10 +40,12 @@ class DesktopSelectDropdown<T> extends StatefulWidget {
     this.padding = const EdgeInsets.symmetric(horizontal: 11, vertical: 6),
     this.borderRadius = 10,
     this.maxLabelWidth = 240,
+    this.wrapTriggerLabel = false,
     this.triggerFillColor,
     this.triggerForegroundColor,
     this.menuBackgroundColor,
     this.embedded = false,
+    this.compact = false,
     this.enabled = true,
     this.focusNode,
     this.placeholder = '',
@@ -58,6 +62,7 @@ class DesktopSelectDropdown<T> extends StatefulWidget {
   final EdgeInsets padding;
   final double borderRadius;
   final double maxLabelWidth;
+  final bool wrapTriggerLabel;
   final Color? triggerFillColor;
   final Color? triggerForegroundColor;
   final Color? menuBackgroundColor;
@@ -69,6 +74,7 @@ class DesktopSelectDropdown<T> extends StatefulWidget {
   /// Hide the trigger chrome so a parent field (for example
   /// [InputDecorator]) can supply the border and fill.
   final bool embedded;
+  final bool compact;
 
   @override
   State<DesktopSelectDropdown<T>> createState() =>
@@ -125,7 +131,8 @@ class _DesktopSelectDropdownState<T> extends State<DesktopSelectDropdown<T>> {
           (i) =>
               oldWidget.options[i].value == widget.options[i].value &&
               oldWidget.options[i].label == widget.options[i].label &&
-              oldWidget.options[i].subtitle == widget.options[i].subtitle,
+              oldWidget.options[i].subtitle == widget.options[i].subtitle &&
+              oldWidget.options[i].icon == widget.options[i].icon,
         ).every((same) => same);
     if (_open && (!widget.enabled || !sameOptions)) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -172,7 +179,10 @@ class _DesktopSelectDropdownState<T> extends State<DesktopSelectDropdown<T>> {
           textDirection: Directionality.of(context),
           textScaler: MediaQuery.textScalerOf(context),
         )..layout();
-        labelWidth = math.max(labelWidth, painter.width);
+        labelWidth = math.max(
+          labelWidth,
+          painter.width + (option.icon == null ? 0 : 24),
+        );
         painter.dispose();
       }
       // Include item padding and the checkmark, even for a narrow trigger.
@@ -242,8 +252,9 @@ class _DesktopSelectDropdownState<T> extends State<DesktopSelectDropdown<T>> {
     final cs = Theme.of(context).colorScheme;
     final reduceMotion = MediaQuery.disableAnimationsOf(context);
     final label = _labelForValue(widget.value);
+    final trailingWidth = widget.compact ? 20.0 : 24.0;
 
-    final baseBorder = widget.embedded
+    final baseBorder = widget.embedded || widget.compact
         ? Colors.transparent
         : cs.outlineVariant.withValues(alpha: 0.18);
     final hoverBorder = widget.embedded ? Colors.transparent : cs.primary;
@@ -323,8 +334,8 @@ class _DesktopSelectDropdownState<T> extends State<DesktopSelectDropdown<T>> {
                         builder: (context, constraints) {
                           final availableWidth = constraints.hasBoundedWidth
                               ? constraints.maxWidth
-                              : widget.maxLabelWidth + 24;
-                          final labelMaxWidth = (availableWidth - 24)
+                              : widget.maxLabelWidth + trailingWidth;
+                          final labelMaxWidth = (availableWidth - trailingWidth)
                               .clamp(0.0, widget.maxLabelWidth)
                               .toDouble();
                           return Row(
@@ -336,10 +347,12 @@ class _DesktopSelectDropdownState<T> extends State<DesktopSelectDropdown<T>> {
                                 ),
                                 child: Text(
                                   label,
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
+                                  maxLines: widget.wrapTriggerLabel ? null : 1,
+                                  overflow: widget.wrapTriggerLabel
+                                      ? TextOverflow.visible
+                                      : TextOverflow.ellipsis,
                                   style: TextStyle(
-                                    fontSize: 14,
+                                    fontSize: widget.compact ? 13 : 14,
                                     color:
                                         (widget.triggerForegroundColor ??
                                                 cs.onSurface)
@@ -347,7 +360,7 @@ class _DesktopSelectDropdownState<T> extends State<DesktopSelectDropdown<T>> {
                                   ),
                                 ),
                               ),
-                              const SizedBox(width: 24),
+                              SizedBox(width: trailingWidth),
                             ],
                           );
                         },
@@ -363,7 +376,7 @@ class _DesktopSelectDropdownState<T> extends State<DesktopSelectDropdown<T>> {
                             curve: Curves.easeOutCubic,
                             child: Icon(
                               lucide.Lucide.ChevronDown,
-                              size: 16,
+                              size: widget.compact ? 14 : 16,
                               color:
                                   (widget.triggerForegroundColor ??
                                           cs.onSurface)
@@ -524,6 +537,7 @@ class _DesktopSelectOverlayState<T> extends State<_DesktopSelectOverlay<T>>
                     onFocused: () => _active = i,
                     label: widget.options[i].label,
                     subtitle: widget.options[i].subtitle,
+                    icon: widget.options[i].icon,
                     selected: widget.selected == widget.options[i].value,
                     onTap: () => widget.onSelected(widget.options[i].value),
                   ),
@@ -550,10 +564,12 @@ class _DesktopSelectOptionTile extends StatefulWidget {
     required this.selected,
     required this.onTap,
     this.subtitle,
+    this.icon,
   });
 
   final String label;
   final String? subtitle;
+  final IconData? icon;
   final bool selected;
   final VoidCallback onTap;
   final FocusNode focusNode;
@@ -670,6 +686,10 @@ class _DesktopSelectOptionTileState extends State<_DesktopSelectOptionTile> {
                   ),
                   child: Row(
                     children: [
+                      if (widget.icon case final icon?) ...[
+                        Icon(icon, size: 16),
+                        const SizedBox(width: 8),
+                      ],
                       Expanded(child: _labelColumn(cs)),
                       const SizedBox(width: 8),
                       Icon(

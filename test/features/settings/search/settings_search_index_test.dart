@@ -68,6 +68,10 @@ void main() {
     final desktop = ids(TargetPlatform.macOS);
     for (final platform in TargetPlatform.values) {
       expect(
+        ids(platform).contains('desktopShowWindowPinButton'),
+        platform == TargetPlatform.windows || platform == TargetPlatform.macOS,
+      );
+      expect(
         ids(
           platform,
         ).contains('displaySettingsPageIosNativeSelectionMenuTitle'),
@@ -133,6 +137,34 @@ void main() {
     },
   );
 
+  test('full-width chat is searchable in desktop Display settings', () {
+    for (final platform in TargetPlatform.values) {
+      final candidate = SettingsSearchIndex(en, platform: platform);
+      final desktop = switch (platform) {
+        TargetPlatform.macOS ||
+        TargetPlatform.windows ||
+        TargetPlatform.linux => true,
+        _ => false,
+      };
+      for (final query in ['full width', '聊天宽度', '全寬']) {
+        final results = candidate
+            .search(query)
+            .where(
+              (item) => item.id == 'desktopDisplaySettingsFullWidthChatTitle',
+            );
+        if (desktop) {
+          expect(results.single.destination, SettingsSearchDestination.display);
+          expect(
+            results.single.targetLabel,
+            en.desktopDisplaySettingsFullWidthChatTitle,
+          );
+        } else {
+          expect(results, isEmpty);
+        }
+      }
+    }
+  });
+
   test(
     'native menu rollback is searchable by its appearance and destination',
     () {
@@ -173,6 +205,21 @@ void main() {
         expect(
           result.targetLabel,
           en.displaySettingsPageUseLegacyCodeBlockStyleTitle,
+        );
+      }
+    }
+  });
+
+  test('legacy collapsible block style routes to rendering settings', () {
+    for (final platform in TargetPlatform.values) {
+      final candidate = SettingsSearchIndex(en, platform: platform);
+      for (final query in ['collapsible block', '折叠栏', '摺疊欄']) {
+        final result = candidate.search(query).first;
+        expect(result.id, 'displaySettingsPageUseLegacyDetailsBlockStyleTitle');
+        expect(result.destination, SettingsSearchDestination.rendering);
+        expect(
+          result.targetLabel,
+          en.displaySettingsPageUseLegacyDetailsBlockStyleTitle,
         );
       }
     }

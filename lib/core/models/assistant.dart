@@ -1,4 +1,5 @@
 import 'dart:convert';
+import '../../utils/utf16_safe_cut.dart';
 import 'assistant_regex.dart';
 import 'health_data_type.dart';
 import 'memory_entry.dart';
@@ -50,6 +51,17 @@ class Assistant {
   final ReasoningRequest? reasoning; // null = no assistant default
   final int? maxTokens; // null = unlimited
   final String systemPrompt;
+
+  /// In-process revision carried by settings dialogs that edit a snapshot.
+  /// It has no meaning across app launches and is not serialized.
+  final int systemPromptRevision;
+
+  /// Short excerpts used by the assistant cards and the settings outline.
+  String get systemPromptPreview {
+    final preview = truncateHeadUtf16Safe(systemPrompt, 256).trim();
+    return systemPrompt.length > 256 ? '$preview…' : preview;
+  }
+
   final bool allowConversationSystemPrompt;
   final bool allowConversationPromptInjection;
   final String messageTemplate; // e.g. "{{ message }}"
@@ -101,7 +113,6 @@ class Assistant {
   // Regex replacement rules
   final List<AssistantRegex> regexRules;
 
-
   const Assistant({
     required this.id,
     required this.name,
@@ -118,6 +129,7 @@ class Assistant {
     this.reasoning,
     this.maxTokens,
     this.systemPrompt = '',
+    this.systemPromptRevision = 0,
     this.allowConversationSystemPrompt = false,
     this.allowConversationPromptInjection = false,
     this.messageTemplate = '{{ message }}',
@@ -151,7 +163,6 @@ class Assistant {
     this.useIso8601TimeFormat = false,
     this.presetMessages = const <PresetMessage>[],
     this.regexRules = const <AssistantRegex>[],
-
   });
 
   Assistant copyWith({
@@ -170,6 +181,7 @@ class Assistant {
     ReasoningRequest? reasoning,
     int? maxTokens,
     String? systemPrompt,
+    int? systemPromptRevision,
     bool? allowConversationSystemPrompt,
     bool? allowConversationPromptInjection,
     String? messageTemplate,
@@ -231,6 +243,7 @@ class Assistant {
       reasoning: clearReasoning ? null : (reasoning ?? this.reasoning),
       maxTokens: clearMaxTokens ? null : (maxTokens ?? this.maxTokens),
       systemPrompt: systemPrompt ?? this.systemPrompt,
+      systemPromptRevision: systemPromptRevision ?? this.systemPromptRevision,
       allowConversationSystemPrompt:
           allowConversationSystemPrompt ?? this.allowConversationSystemPrompt,
       allowConversationPromptInjection:
@@ -290,7 +303,6 @@ class Assistant {
       useIso8601TimeFormat: useIso8601TimeFormat ?? this.useIso8601TimeFormat,
       presetMessages: presetMessages ?? this.presetMessages,
       regexRules: regexRules ?? this.regexRules,
-
     );
   }
 
@@ -345,7 +357,6 @@ class Assistant {
     'useIso8601TimeFormat': useIso8601TimeFormat,
     'presetMessages': PresetMessage.encodeList(presetMessages),
     'regexRules': regexRules.map((e) => e.toJson()).toList(),
-
   };
 
   static ReasoningRequest? _readReasoning(Object? value) {
@@ -506,7 +517,6 @@ class Assistant {
       }
       return const <AssistantRegex>[];
     })(),
-
   );
 
   static String memorySmartAddModeToString(MemorySmartAddMode mode) {

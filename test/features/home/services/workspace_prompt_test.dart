@@ -76,8 +76,10 @@ class _PackedGenerationService extends MessageGenerationService {
     required String? assistantId,
     required String providerKey,
     required String modelId,
+    Set<String> imageFilteredRevisions = const {},
     String? requiredAttachmentMessageId,
     bool syncWorkspaceAttachments = true,
+    bool discoverWorkspaceTools = false,
     bool persistWorldBookActivation = true,
     void Function(int before, int after)? onWorldBookActivationPersisted,
   }) async => packed;

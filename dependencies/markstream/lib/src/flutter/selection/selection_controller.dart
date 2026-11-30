@@ -292,28 +292,31 @@ class DocumentSelectionBinding {
       // between generated field characters and characters in source code.
       segments.add(TextSegment(text: text, sourceSpan: node.span, node: node));
     }
-    segments.sort((a, b) => a.sourceSpan.start.compareTo(b.sourceSpan.start));
     if (segments.isEmpty) return null;
+    // Rendered separators belong at their display offsets even when they
+    // share a source anchor with earlier content.
+    final content = selection_slice.selectedDocument(
+      document,
+      segments,
+      replacements: replacements,
+      visible: {
+        for (final fragment in fragments) fragment.widget.node,
+        for (final fragment in fragments)
+          for (final segment in fragment.widget.segments)
+            if (segment.node != null) segment.node!,
+        for (final group in groups)
+          if (group.node() != null) group.node()!,
+      },
+      complete: {
+        for (final group in groups)
+          if (group.node() != null && group.complete) group.node()!,
+      },
+    );
+    segments.sort((a, b) => a.sourceSpan.start.compareTo(b.sourceSpan.start));
     return MarkstreamSelection(
       document: document,
       segments: segments,
-      content: selection_slice.selectedDocument(
-        document,
-        segments,
-        replacements: replacements,
-        visible: {
-          for (final fragment in fragments) fragment.widget.node,
-          for (final fragment in fragments)
-            for (final segment in fragment.widget.segments)
-              if (segment.node != null) segment.node!,
-          for (final group in groups)
-            if (group.node() != null) group.node()!,
-        },
-        complete: {
-          for (final group in groups)
-            if (group.node() != null && group.complete) group.node()!,
-        },
-      ),
+      content: content,
     );
   }
 }
@@ -379,12 +382,16 @@ class MarkstreamSelectionFragment extends StatefulWidget {
     required this.child,
     this.rangeRect,
     this.prepareRange,
+    this.selectionDelegate,
   });
   final MarkdownNode node;
   final List<TextSegment> segments;
   final Widget child;
   final Rect? Function(TextRange)? rangeRect;
   final bool Function(TextRange)? prepareRange;
+
+  /// Delegate of an enclosing container covering exactly this fragment.
+  final StableSelectionDelegate? selectionDelegate;
   @override
   State<MarkstreamSelectionFragment> createState() =>
       _MarkstreamSelectionFragmentState();
@@ -392,13 +399,14 @@ class MarkstreamSelectionFragment extends StatefulWidget {
 
 class _MarkstreamSelectionFragmentState
     extends State<MarkstreamSelectionFragment> {
-  final _delegate = StableSelectionDelegate();
+  late StableSelectionDelegate _delegate;
   bool _registered = false;
   DocumentSelectionBinding? _binding;
   late TextIndex _index;
   @override
   void initState() {
     super.initState();
+    _delegate = widget.selectionDelegate ?? StableSelectionDelegate();
     _index = TextIndex.fromSegments(widget.segments);
     _delegate.addListener(_changed);
   }
@@ -420,6 +428,16 @@ class _MarkstreamSelectionFragmentState
   @override
   void didUpdateWidget(MarkstreamSelectionFragment oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (oldWidget.selectionDelegate != widget.selectionDelegate) {
+      _delegate.removeListener(_changed);
+      if (oldWidget.selectionDelegate == null) {
+        final retired = _delegate;
+        // The old container must unmount before its delegate is disposed.
+        WidgetsBinding.instance.addPostFrameCallback((_) => retired.dispose());
+      }
+      _delegate = widget.selectionDelegate ?? StableSelectionDelegate();
+      _delegate.addListener(_changed);
+    }
     if (oldWidget.segments != widget.segments)
       _index = TextIndex.fromSegments(widget.segments);
     _changed();
@@ -456,7 +474,7 @@ class _MarkstreamSelectionFragmentState
     // This delegate already owns the exact range and emits selection changes.
     // A second SelectionListener container would rebuild all selected line
     // geometry and walk the same ranges again on every handle movement.
-    return _registered
+    return _registered && widget.selectionDelegate == null
         ? SelectionContainer(delegate: _delegate, child: widget.child)
         : widget.child;
   }
@@ -465,7 +483,8 @@ class _MarkstreamSelectionFragmentState
   void dispose() {
     _binding?.fragments.remove(this);
     _changed();
-    _delegate.dispose();
+    _delegate.removeListener(_changed);
+    if (widget.selectionDelegate == null) _delegate.dispose();
     super.dispose();
   }
 }

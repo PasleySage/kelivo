@@ -1,15 +1,21 @@
+import '../services/media/fal_model_catalog.dart';
+import '../services/media/replicate_models.dart';
+import '../services/media/modelscope_models.dart';
 import '../models/image_upload_quality.dart';
 export '../models/image_upload_quality.dart';
 import '../models/attachment_retention.dart';
+import '../models/text_attachment_limit.dart';
 import '../models/native_compaction.dart';
 import '../../l10n/app_language.dart';
 import '../models/compression_config.dart';
 import '../services/auth/provider_oauth_service.dart';
 import '../models/mobile_background_settings.dart';
+import '../models/sidebar_layout.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'dart:collection';
+import 'package:collection/collection.dart' show DeepCollectionEquality;
 import 'dart:io';
 import 'package:socks5_proxy/socks_client.dart' as socks;
 import 'package:shared_preferences/shared_preferences.dart';
@@ -34,6 +40,7 @@ import '../models/backup.dart';
 import '../models/compress_context_options.dart';
 import '../models/auto_retry_options.dart';
 import '../models/provider_group.dart';
+import '../models/provider_balance_refresh_interval.dart';
 import '../services/haptics.dart';
 import '../services/api/retry_policy.dart';
 import '../services/screen_wakelock.dart';
@@ -42,13 +49,16 @@ import '../../utils/sandbox_path_resolver.dart';
 import '../../utils/avatar_cache.dart';
 import '../models/assistant.dart';
 import '../models/model_spec.dart';
+import '../models/media_creation.dart';
 import '../models/reasoning_request.dart';
+import '../services/model_spec/model_list_metadata_cache.dart';
 import '../services/model_spec/model_spec_resolver.dart';
 import '../services/model_spec/ollama_model_service.dart';
 import '../../utils/provider_grouping_logic.dart';
 import '../../utils/brand_assets.dart';
 import '../../utils/image_compressor.dart';
 import '../database/business_preferences.dart';
+import '../database/business_settings_router.dart';
 import '../services/backup/backup_secure_password_store.dart';
 import '../services/backup/backup_encryption.dart';
 import '../services/backup/backup_cancel_token.dart';
@@ -58,8 +68,12 @@ import '../../theme/palettes.dart';
 import '../../theme/custom_theme.dart';
 import '../../theme/chat_bubble_style.dart';
 import '../models/tool_schema_override.dart';
+import '../models/translation_language.dart';
 import '../services/app_exit_flush.dart';
 import '../services/linux_window_service.dart';
+import '../services/provider_balance_refresh.dart';
+import '../services/usage/usage_recorder.dart';
+import '../utils/model_cost.dart';
 import '../../desktop/desktop_startup_service.dart';
 
 // Desktop: topic list position
@@ -80,6 +94,20 @@ enum DesktopMessageNavButtonsMode {
 // Mobile: message navigation buttons visibility mode
 enum MobileMessageNavButtonsMode { always, scroll, never }
 
+enum ChatMathFont { standard, stixTwo }
+
+enum TokenFooterPlacement { corner, below }
+
+enum TokenFooterItem {
+  total,
+  inputOutput,
+  cache,
+  speed,
+  duration,
+  cost,
+  requests,
+}
+
 class SettingsProvider extends ChangeNotifier {
   static const String _providersOrderKey = 'providers_order_v1';
   static const String _providerGroupsKey =
@@ -98,10 +126,13 @@ class SettingsProvider extends ChangeNotifier {
     'OpenRouter',
     'KelivoIN',
     '10dian-API',
+    'Sean AI',
     'DeepSeek',
     'SiliconFlow',
     'AIhubmix',
     '随想AI中转站',
+    'Mumu API',
+    '芯云',
     'MaruCode',
     '砂糖酒馆',
     'Vercel',
@@ -111,6 +142,7 @@ class SettingsProvider extends ChangeNotifier {
     'Claude',
     'Grok',
     'ByteDance',
+    'fal',
   ];
   static const Set<String> _builtInProviderKeys = {
     ..._builtInProviderKeysInOrder,
@@ -124,6 +156,7 @@ class SettingsProvider extends ChangeNotifier {
   static const String _selectedModelKey = 'selected_model_v1';
   static const String _perChatModelEnabledKey = 'per_chat_model_enabled_v1';
   static const String _titleModelKey = 'title_model_v1';
+  static const String _promptEnhancePromptKey = 'prompt_enhance_prompt_v1';
   static const String _titleGenerationEnabledKey =
       'title_generation_enabled_v1';
   static const String _titlePromptKey = 'title_prompt_v1';
@@ -213,6 +246,10 @@ class SettingsProvider extends ChangeNotifier {
   static const String _displayShowTokenStatsKey = 'display_show_token_stats_v1';
   static const String _displayShowTotalTokensKey =
       'display_show_total_tokens_v1';
+  static const _tokenFooterPlacementKey = 'display_token_footer_placement_v1';
+  static const _tokenFooterItemsKey = 'display_token_footer_items_v1';
+  static const String _usageCurrencyKey = 'usage_display_currency_v1';
+  static const String _usageCnyPerUsdKey = 'usage_cny_per_usd_v1';
   static const String _displayShowUserNameTimestampKey =
       'display_show_user_name_timestamp_v1';
   static const String _displayShowUserNameKey = 'display_show_user_name_v1';
@@ -226,6 +263,9 @@ class SettingsProvider extends ChangeNotifier {
   static const String _displayShowThinkingCardsKey =
       'display_show_thinking_cards_v1';
   static const String _displayShowToolCardsKey = 'display_show_tool_cards_v1';
+  static const String _inlineChatImagesKey = 'display_inline_chat_images_v1';
+  static const String _showChatImageInfoKey = 'display_chat_image_info_v1';
+  static const String _showChatImageLinkKey = 'display_chat_image_link_v1';
   static const String _displayShowProducedFilesKey =
       'display_show_produced_files_v1';
   static const String _displayShowReasoningLevelBadgeKey =
@@ -275,7 +315,7 @@ class SettingsProvider extends ChangeNotifier {
       'display_haptics_on_card_tap_v1';
   static const String _displayKeepScreenOnDuringGenerationKey =
       'display_keep_screen_on_during_generation_v1';
-  static const String _displayShowAppUpdatesKey = 'display_show_app_updates_v1';
+  static const String _autoCheckAppUpdatesKey = 'display_show_app_updates_v1';
   static const String _displayKeepSidebarOpenOnAssistantTapKey =
       'display_keep_sidebar_open_on_assistant_tap_v1';
   static const String _displayKeepSidebarOpenOnTopicTapKey =
@@ -294,7 +334,11 @@ class SettingsProvider extends ChangeNotifier {
       'display_long_paste_as_file_v1';
   static const String _displayLongPasteAsFileThresholdKey =
       'display_long_paste_as_file_threshold_v1';
+  static const String _textAttachmentLimitMiBKey =
+      'display_text_attachment_limit_mib_v1';
   static const String _desktopSendShortcutKey = 'desktop_send_shortcut_v1';
+  static const String _displayDesktopFullWidthChatKey =
+      'display_desktop_full_width_chat_v1';
   static const String _displayChatFontScaleKey = 'display_chat_font_scale_v1';
   static const String _displayUiFontScaleKey = 'display_ui_font_scale_v1';
   static const String _displayInputFontScaleKey = 'display_input_font_scale_v1';
@@ -310,10 +354,13 @@ class SettingsProvider extends ChangeNotifier {
       'display_enable_dollar_latex_v1';
   static const String _displayEnableMathRenderingKey =
       'display_enable_math_rendering_v1';
+  static const String _chatMathFontKey = 'display_chat_math_font_v1';
   static const String _displayUseLegacyInlineCodeStyleKey =
       'display_use_legacy_inline_code_style_v1';
   static const String _displayUseLegacyCodeBlockStyleKey =
       'display_use_legacy_code_block_style_v1';
+  static const String _displayUseLegacyDetailsBlockStyleKey =
+      'display_use_legacy_details_block_style_v1';
   static const String _displayEnableUserMarkdownKey =
       'display_enable_user_markdown_v1';
   static const String _displayEnableReasoningMarkdownKey =
@@ -366,6 +413,8 @@ class SettingsProvider extends ChangeNotifier {
       'chat_bubble_style_overrides_v1';
   static const String _userChatBubbleStyleOverridesKey =
       'chat_bubble_style_overrides_user_v1';
+  static const String _thinkingToolCardStyleKey =
+      'chat_bubble_style_thinking_tool_card_v1';
   static const String _toolSchemaOverridesKey = 'tool_schema_overrides_v1';
   static const String _mobileAssistantEditTabOrderKey =
       'mobile_assistant_edit_tab_order_v1';
@@ -408,6 +457,10 @@ class SettingsProvider extends ChangeNotifier {
   static const String _translateModelKey = 'translate_model_v1';
   static const String _translatePromptKey = 'translate_prompt_v1';
   static const String _translateTargetLangKey = 'translate_target_lang_v1';
+  static const String _translateVisibleLanguageCodesKey =
+      'translate_visible_language_codes_v1';
+  static const String _translateCustomLanguagesKey =
+      'translate_custom_languages_v1';
   static const String _ocrEnabledKey = 'ocr_enabled_v1';
   static const String _learningModeEnabledKey = 'learning_mode_enabled_v1';
   static const String _learningModePromptKey = 'learning_mode_prompt_v1';
@@ -598,6 +651,31 @@ class SettingsProvider extends ChangeNotifier {
   Map<String, ProviderConfig> _providerConfigs = {};
   Map<String, ProviderConfig> get providerConfigs =>
       Map.unmodifiable(_providerConfigs);
+  static const _defaultBalanceRefreshOnReply = true;
+  int _balanceRefreshInterval = 0;
+  bool _balanceRefreshOnReply = _defaultBalanceRefreshOnReply;
+  int get balanceRefreshInterval => _balanceRefreshInterval;
+  bool get balanceRefreshOnReply => _balanceRefreshOnReply;
+  StreamSubscription<String>? _mediaBalanceSubscription;
+  ProviderBalanceRefresh? _balanceRefresh;
+  ProviderBalanceRefresh get balanceRefresh =>
+      _balanceRefresh ??= ProviderBalanceRefresh(this);
+
+  int balanceRefreshIntervalFor(ProviderConfig config) =>
+      config.balanceRefreshInterval ?? _balanceRefreshInterval;
+
+  bool balanceRefreshOnReplyFor(ProviderConfig config) =>
+      config.balanceRefreshOnReply ?? _balanceRefreshOnReply;
+
+  void refreshBalanceAfterReply(String providerKey) {
+    final config = getProviderConfig(providerKey);
+    if (config.enabled &&
+        config.balanceEnabled == true &&
+        balanceRefreshOnReplyFor(config)) {
+      balanceRefresh.replyFinished(providerKey);
+    }
+  }
+
   bool get hasAnyActiveModel => _providerConfigs.values.any(
     (c) => c.enabled && c.enabledModels.isNotEmpty,
   );
@@ -644,6 +722,9 @@ class SettingsProvider extends ChangeNotifier {
   ];
   List<SearchServiceOptions> get searchServices =>
       List.unmodifiable(_searchServices);
+  final _searchServiceAvatars = <String, AvatarConfig>{};
+  AvatarConfig? searchServiceAvatar(String serviceId) =>
+      _searchServiceAvatars[serviceId];
   SearchCommonOptions _searchCommonOptions = const SearchCommonOptions();
   SearchCommonOptions get searchCommonOptions => _searchCommonOptions;
   int _searchServiceSelected = 0;
@@ -686,8 +767,12 @@ class SettingsProvider extends ChangeNotifier {
   SettingsProvider(
     this._preferences, {
     this.onProviderModelsRetired,
+    Stream<String>? mediaOutputsSaved,
     this.backupPasswordStore = const BackupSecurePasswordStore(),
   }) {
+    _mediaBalanceSubscription = mediaOutputsSaved?.listen(
+      refreshBalanceAfterReply,
+    );
     ProviderOAuthService.instance.bind(this);
     _appLocaleTag = _readAppLocaleTag(_preferences);
     _loaded = _load();
@@ -708,6 +793,7 @@ class SettingsProvider extends ChangeNotifier {
     await prefs.load();
     final localPreferences = await SharedPreferences.getInstance();
     await OllamaModelService.instance.ensureLoaded();
+    await ModelListMetadataCache.instance.ensureLoaded();
     _providersOrder = prefs.getStringList(_providersOrderKey) ?? [];
     final m = prefs.getString(_themeModeKey);
     switch (m) {
@@ -724,6 +810,11 @@ class SettingsProvider extends ChangeNotifier {
     _useDynamicColor = prefs.getBool(_useDynamicColorKey) ?? true;
     _loadCustomThemes(prefs);
     final cfgStr = prefs.getString(_providerConfigsKey);
+    _balanceRefreshInterval =
+        prefs.getInt(BusinessKeyRegistry.balanceRefreshIntervalKey) ?? 0;
+    _balanceRefreshOnReply =
+        prefs.getBool(BusinessKeyRegistry.balanceRefreshOnReplyKey) ??
+        _defaultBalanceRefreshOnReply;
     if (cfgStr != null && cfgStr.isNotEmpty) {
       try {
         final raw = jsonDecode(cfgStr) as Map<String, dynamic>;
@@ -802,6 +893,13 @@ class SettingsProvider extends ChangeNotifier {
         _titleModelId = parts.sublist(1).join('::');
       }
     }
+    for (final slot in CreationModelSlot.values) {
+      if (prefs.getString(slot.settingKey) case final key?) {
+        _creationModelKeys[slot] = key;
+      }
+    }
+    _promptEnhancePrompt =
+        prefs.getString(_promptEnhancePromptKey) ?? defaultPromptEnhancePrompt;
     _perChatModelEnabled = prefs.getBool(_perChatModelEnabledKey) ?? false;
     _titleGenerationEnabled = prefs.getBool(_titleGenerationEnabledKey) ?? true;
     // load title prompt
@@ -822,10 +920,19 @@ class SettingsProvider extends ChangeNotifier {
         ? defaultTranslatePrompt
         : transp;
     // load translate target language
-    final targetLang = prefs.getString(_translateTargetLangKey);
-    if (targetLang != null && targetLang.trim().isNotEmpty) {
-      _translateTargetLang = targetLang.trim();
+    if (_translateTargetRevision == 0) {
+      _translateTargetLang = _savedTranslateTargetLang;
     }
+    _customTranslationLanguages = _decodeCustomTranslationLanguages(
+      prefs.get(_translateCustomLanguagesKey),
+    );
+    final visibleLanguages = _translationLanguagesForCodes(
+      prefs.getStringList(_translateVisibleLanguageCodesKey) ?? const [],
+      _customTranslationLanguages,
+    );
+    _visibleTranslationLanguages = visibleLanguages.isEmpty
+        ? supportedLanguages
+        : visibleLanguages;
     // load OCR model
     final ocrSel = prefs.getString(_ocrModelKey);
     if (ocrSel != null && ocrSel.contains('::')) {
@@ -1039,12 +1146,34 @@ class SettingsProvider extends ChangeNotifier {
             .clamp(minMemoryInjectionMaxItems, maxMemoryInjectionMaxItems);
 
     // display settings
+    _desktopFullWidthChat =
+        prefs.getBool(_displayDesktopFullWidthChatKey) ?? false;
     _showUserAvatar = prefs.getBool(_displayShowUserAvatarKey) ?? true;
     _showModelIcon = prefs.getBool(_displayShowModelIconKey) ?? true;
     _showModelNameTimestamp =
         prefs.getBool(_displayShowModelNameTimestampKey) ?? true;
     _showTokenStats = prefs.getBool(_displayShowTokenStatsKey) ?? true;
     _showTotalTokens = prefs.getBool(_displayShowTotalTokensKey) ?? false;
+    _tokenFooterPlacement =
+        prefs.getString(_tokenFooterPlacementKey) ==
+            TokenFooterPlacement.below.name
+        ? TokenFooterPlacement.below
+        : TokenFooterPlacement.corner;
+    final savedItems = prefs.getStringList(_tokenFooterItemsKey);
+    final items = TokenFooterItem.values.where(
+      (item) => savedItems?.contains(item.name) == true,
+    );
+    _tokenFooterItems = items.isEmpty
+        ? const {TokenFooterItem.total}
+        : Set.unmodifiable(items);
+    final usageCurrency = prefs.getString(_usageCurrencyKey);
+    _usageCurrency = UsageCurrency(
+      display: UsageCurrency.supported.contains(usageCurrency)
+          ? usageCurrency!
+          : 'USD',
+      cnyPerUsd: prefs.getDouble(_usageCnyPerUsdKey),
+    );
+    UsageRecorder.instance.currency = _usageCurrency;
     _showUserNameTimestamp =
         prefs.getBool(_displayShowUserNameTimestampKey) ?? true;
     // new split settings: default to the legacy combined setting value for backward compat
@@ -1061,6 +1190,9 @@ class SettingsProvider extends ChangeNotifier {
         prefs.getBool(_displayShowUserMessageActionsKey) ?? true;
     _showThinkingCards = prefs.getBool(_displayShowThinkingCardsKey) ?? true;
     _showToolCards = prefs.getBool(_displayShowToolCardsKey) ?? true;
+    _inlineChatImages = prefs.getBool(_inlineChatImagesKey) ?? false;
+    _showChatImageInfo = prefs.getBool(_showChatImageInfoKey) ?? true;
+    _showChatImageLink = prefs.getBool(_showChatImageLinkKey) ?? true;
     _showProducedFiles = prefs.getBool(_displayShowProducedFilesKey) ?? true;
     _showReasoningLevelBadge =
         prefs.getBool(_displayShowReasoningLevelBadgeKey) ?? false;
@@ -1112,9 +1244,31 @@ class SettingsProvider extends ChangeNotifier {
     _keepScreenOnDuringGeneration =
         prefs.getBool(_displayKeepScreenOnDuringGenerationKey) ?? false;
     ScreenWakelock.setEnabled(_keepScreenOnDuringGeneration);
-    _showAppUpdates = prefs.getBool(_displayShowAppUpdatesKey) ?? true;
+    _autoCheckAppUpdates = prefs.getBool(_autoCheckAppUpdatesKey) ?? true;
     _keepSidebarOpenOnAssistantTap =
         prefs.getBool(_displayKeepSidebarOpenOnAssistantTapKey) ?? false;
+    _mobileSidebarLayout = SidebarLayout.fromPreferences(
+      prefs.getString(BusinessKeyRegistry.mobileSidebarStyleKey),
+      prefs.getStringList(BusinessKeyRegistry.mobileSidebarBlockOrderKey),
+    );
+    _mobileSidebarEntries = decodeSidebarEntries(
+      prefs.getString(BusinessKeyRegistry.mobileSidebarEntriesKey),
+      defaultMobileSidebarEntries,
+    );
+    _mediaEntrySeen =
+        prefs.getBool(BusinessKeyRegistry.mediaEntrySeenKey) ?? false;
+    _desktopRailEntries = decodeSidebarEntries(
+      prefs.getString(BusinessKeyRegistry.desktopRailEntriesKey),
+      defaultDesktopSidebarEntries,
+    );
+    _showSidebarCustomizeInMore =
+        prefs.getBool(BusinessKeyRegistry.mobileSidebarShowCustomizeKey) ??
+        true;
+    _hideSidebarSingleAssistant =
+        prefs.getBool(
+          BusinessKeyRegistry.mobileSidebarHideSingleAssistantKey,
+        ) ??
+        false;
     _keepSidebarOpenOnTopicTap =
         prefs.getBool(_displayKeepSidebarOpenOnTopicTapKey) ?? false;
     _keepAssistantListExpandedOnSidebarClose =
@@ -1155,6 +1309,11 @@ class SettingsProvider extends ChangeNotifier {
       _enterToSendOnMobile = enterToSendPref;
     }
     _longPasteAsFile = prefs.getBool(_displayLongPasteAsFileKey) ?? true;
+    final limitMiB = prefs.get(_textAttachmentLimitMiBKey);
+    _textAttachmentLimitMiB =
+        limitMiB is int && TextAttachmentLimit.isValidMiB(limitMiB)
+        ? limitMiB
+        : TextAttachmentLimit.defaultMiB;
     _longPasteAsFileThreshold =
         (prefs.getInt(_displayLongPasteAsFileThresholdKey) ??
                 defaultLongPasteAsFileThreshold)
@@ -1213,10 +1372,15 @@ class SettingsProvider extends ChangeNotifier {
     _enableDollarLatex = prefs.getBool(_displayEnableDollarLatexKey) ?? true;
     _enableMathRendering =
         prefs.getBool(_displayEnableMathRenderingKey) ?? true;
+    _chatMathFont = prefs.get(_chatMathFontKey) == ChatMathFont.stixTwo.name
+        ? ChatMathFont.stixTwo
+        : ChatMathFont.standard;
     _useLegacyInlineCodeStyle =
         prefs.getBool(_displayUseLegacyInlineCodeStyleKey) ?? false;
     _useLegacyCodeBlockStyle =
         prefs.getBool(_displayUseLegacyCodeBlockStyleKey) ?? true;
+    _useLegacyDetailsBlockStyle =
+        prefs.getBool(_displayUseLegacyDetailsBlockStyleKey) ?? false;
     _enableUserMarkdown = prefs.getBool(_displayEnableUserMarkdownKey) ?? true;
     _enableReasoningMarkdown =
         prefs.getBool(_displayEnableReasoningMarkdownKey) ?? true;
@@ -1261,6 +1425,11 @@ class SettingsProvider extends ChangeNotifier {
     _linuxHideTitleBar =
         LinuxWindowService.isSupported &&
         (localPreferences.getBool(LinuxWindowService.hideTitleBarKey) ?? false);
+    _desktopShowWindowPinButton =
+        localPreferences.getBool(
+          BusinessKeyRegistry.desktopShowWindowPinButtonKey,
+        ) ??
+        false;
 
     _desktopAutostartHidden = await DesktopStartupService.readHidden();
 
@@ -1352,6 +1521,23 @@ class SettingsProvider extends ChangeNotifier {
         // Keep null so a corrupt user key still follows assistant.
       }
     }
+    final thinkingToolCardStyleRaw = prefs.getString(_thinkingToolCardStyleKey);
+    _thinkingToolCardStyle = null;
+    if (thinkingToolCardStyleRaw != null) {
+      try {
+        if (jsonDecode(thinkingToolCardStyleRaw) case {
+          'enabled': final bool enabled,
+          'overrides': final Map<String, dynamic> overrides,
+        }) {
+          _thinkingToolCardStyle = (
+            enabled: enabled,
+            overrides: ChatBubbleStyleOverrides.fromJson(overrides),
+          );
+        }
+      } on FormatException {
+        // Malformed data follows the assistant style.
+      }
+    }
     _toolSchemaOverrides = _decodeToolSchemaOverrides(
       prefs.getString(_toolSchemaOverridesKey),
     );
@@ -1388,13 +1574,19 @@ class SettingsProvider extends ChangeNotifier {
     final searchServicesStr = prefs.getString(_searchServicesKey);
     if (searchServicesStr != null && searchServicesStr.isNotEmpty) {
       try {
-        final list = jsonDecode(searchServicesStr) as List;
-        final decoded = list
-            .map(
-              (e) => SearchServiceOptions.fromJson(e as Map<String, dynamic>),
-            )
-            .toList();
-        if (decoded.isNotEmpty) _searchServices = decoded;
+        final services = <SearchServiceOptions>[];
+        final avatars = <String, AvatarConfig>{};
+        for (final entry in jsonDecode(searchServicesStr) as List) {
+          final json = entry as Map<String, dynamic>;
+          final service = SearchServiceOptions.fromJson(json);
+          services.add(service);
+          final avatar = AvatarConfig.fromJson(json['avatar']);
+          if (avatar != null) avatars[service.id] = avatar;
+        }
+        if (services.isNotEmpty) {
+          _searchServices = services;
+          _searchServiceAvatars.addAll(avatars);
+        }
       } catch (_) {}
     }
     final searchCommonStr = prefs.getString(_searchCommonKey);
@@ -1438,38 +1630,36 @@ class SettingsProvider extends ChangeNotifier {
     AutoRetryConfig.current = _autoRetry;
 
     // load network TTS services
+    String? migratedTtsServices;
     try {
       final ttsStr = prefs.getString(_ttsServicesKey) ?? '';
       if (ttsStr.isNotEmpty) {
-        final list = jsonDecode(ttsStr) as List;
-        var generatedMissingIds = false;
-        _ttsServices = [
-          for (final value in list)
-            TtsServiceOptions.fromJson(() {
-              final map = value is Map<String, dynamic>
-                  ? value
-                  : Map<String, dynamic>.from(value as Map);
-              if ((map['id'] ?? '').toString().trim().isEmpty) {
-                generatedMissingIds = true;
-              }
-              return map;
-            }()),
-        ];
-        // Legacy rows had no stable identifier. Persist generated IDs before
-        // migrating the selected index so the UUID remains valid next launch.
-        if (generatedMissingIds) {
-          await prefs.setString(
-            _ttsServicesKey,
-            jsonEncode(
-              _ttsServices.map((service) => service.toJson()).toList(),
-            ),
-          );
-        }
+        final rows = (jsonDecode(ttsStr) as List).cast<Map<String, dynamic>>();
+        var changed = false;
+        _ttsServices = rows.map((row) {
+          final service = TtsServiceOptions.fromJson(row);
+          if (row['id']?.toString() != service.id) {
+            row['id'] = service.id;
+            changed = true;
+          }
+          if (service is GeminiTtsOptions &&
+              row['model'] is String &&
+              row['model'] != service.model) {
+            row['model'] = service.model;
+            changed = true;
+          }
+          return service;
+        }).toList();
+        // Patch the stored rows so custom fields and other services survive.
+        if (changed) migratedTtsServices = jsonEncode(rows);
       } else {
         _ttsServices = const <TtsServiceOptions>[];
       }
     } catch (_) {
       _ttsServices = const <TtsServiceOptions>[];
+    }
+    if (migratedTtsServices != null) {
+      await prefs.setString(_ttsServicesKey, migratedTtsServices);
     }
     final storedTtsId = prefs.getString(_ttsSelectedServiceIdKey);
     if (storedTtsId != null) {
@@ -1525,24 +1715,6 @@ class SettingsProvider extends ChangeNotifier {
     }
     _backupEncryptionEnabled =
         prefs.getBool(_backupEncryptionEnabledKey) ?? false;
-    // webdav config
-    final webdavStr = prefs.getString(_webDavConfigKey);
-    if (webdavStr != null && webdavStr.isNotEmpty) {
-      try {
-        _webDavConfig = WebDavConfig.fromJson(
-          jsonDecode(webdavStr) as Map<String, dynamic>,
-        );
-      } catch (_) {}
-    }
-    // s3 config
-    final s3Str = prefs.getString(_s3ConfigKey);
-    if (s3Str != null && s3Str.isNotEmpty) {
-      try {
-        _s3Config = S3Config.fromJson(
-          jsonDecode(s3Str) as Map<String, dynamic>,
-        );
-      } catch (_) {}
-    }
     if (_providerConfigs.isEmpty) {
       // Seed a couple of sensible defaults on first launch, but do not recreate
       // providers implicitly during later reads (e.g., when switching chats).
@@ -1550,6 +1722,9 @@ class SettingsProvider extends ChangeNotifier {
       ensureProviderConfig('Tensdaq', defaultName: 'Tensdaq');
       ensureProviderConfig('SiliconFlow', defaultName: 'SiliconFlow');
       ensureProviderConfig('AIhubmix', defaultName: 'AIhubmix');
+    }
+    if (!_providerConfigs.containsKey('Sean AI')) {
+      ensureProviderConfig('Sean AI');
       final seededConfigs = _providerConfigs.map(
         (key, config) => MapEntry(key, config.toJson()),
       );
@@ -1582,6 +1757,31 @@ class SettingsProvider extends ChangeNotifier {
     await _reloadLocalFontsIfAny();
 
     // Final cleanup pass for provider order + grouping state (best-effort).
+    // Reordering providers in the preview also persisted unused presets.
+    // Keep entries with settings, models, or a group chosen by the user.
+    var removedUnusedPreset = false;
+    for (final key in const ['Replicate', 'ModelScope', 'BytePlus']) {
+      final saved = _providerConfigs[key];
+      if (saved == null ||
+          saved.enabled ||
+          saved.apiKey.isNotEmpty ||
+          saved.modelOverrides.isNotEmpty ||
+          _providerGroupMap.containsKey(key)) {
+        continue;
+      }
+      final preset = ProviderConfig.defaultsFor(key);
+      if (listEquals(saved.models, preset.models) &&
+          const DeepCollectionEquality().equals(
+            saved.toJson(),
+            preset.toJson(),
+          )) {
+        _providerConfigs.remove(key);
+        removedUnusedPreset = true;
+      }
+    }
+    if (removedUnusedPreset) {
+      await prefs.setString(_providerConfigsKey, jsonEncode(_providerConfigs));
+    }
     if (_cleanupProviderOrderAndGrouping()) {
       try {
         await prefs.setStringList(_providersOrderKey, _providersOrder);
@@ -1661,6 +1861,17 @@ class SettingsProvider extends ChangeNotifier {
 
   // Apply global proxy to Dart IO layer; provider-level proxies take precedence at call sites.
   String _lastProxySignature = '';
+
+  /// Whether the current app proxy routes requests to this destination.
+  static bool routesThroughGlobalProxy(Uri uri) {
+    final bypass = switch (HttpOverrides.current) {
+      _ProxyHttpOverrides(:final bypassRules) ||
+      _SocksProxyHttpOverrides(:final bypassRules) => bypassRules,
+      _ => null,
+    };
+    return bypass != null && !_shouldBypassProxy(uri.host, bypass);
+  }
+
   void applyGlobalProxyOverridesIfNeeded() {
     try {
       final enabled = _globalProxyEnabled;
@@ -2476,22 +2687,82 @@ class SettingsProvider extends ChangeNotifier {
     });
   }
 
-  WebDavConfig _webDavConfig = const WebDavConfig();
-  WebDavConfig get webDavConfig => _webDavConfig;
-  Future<void> setWebDavConfig(WebDavConfig cfg) async {
-    _webDavConfig = cfg;
-    notifyListeners();
-    final prefs = _preferences;
-    await prefs.setString(_webDavConfigKey, jsonEncode(cfg.toJson()));
+  int _webDavWrites = 0;
+  int _s3Writes = 0;
+  final _reportedInvalidBackupFields = <String>{};
+  bool get savingWebDavConfig => _webDavWrites > 0;
+  bool get savingS3Config => _s3Writes > 0;
+
+  // BusinessStartupGate loads these preferences before the first frame.
+  ({WebDavConfig webDav, S3Config s3}) get backupConfigs {
+    final webDav = WebDavConfig.fromPreference(
+      _preferences.get(_webDavConfigKey),
+      onInvalidField: (field) =>
+          _reportInvalidBackupField(_webDavConfigKey, field),
+    );
+    final s3 = S3Config.fromPreference(
+      _preferences.get(_s3ConfigKey),
+      onInvalidField: (field) => _reportInvalidBackupField(_s3ConfigKey, field),
+    );
+    if (setEquals(webDav.scope.excluded, s3.scope.excluded)) {
+      return (webDav: webDav, s3: s3);
+    }
+    // Both destinations store the shared selection. An explicit exclusion in
+    // either copy still applies if the other copy is missing or damaged.
+    final scope = webDav.scope.intersect(s3.scope);
+    return (
+      webDav: webDav.copyWith(scope: scope),
+      s3: s3.copyWith(scope: scope),
+    );
   }
 
-  S3Config _s3Config = const S3Config();
-  S3Config get s3Config => _s3Config;
-  Future<void> setS3Config(S3Config cfg) async {
-    _s3Config = cfg;
+  WebDavConfig get webDavConfig => backupConfigs.webDav;
+  S3Config get s3Config => backupConfigs.s3;
+
+  void _reportInvalidBackupField(String key, String? field) {
+    final name = field == null ? key : '$key.$field';
+    if (_reportedInvalidBackupFields.add(name)) {
+      debugPrint('[BackupSettings] Ignoring invalid $name.');
+    }
+  }
+
+  Future<void> updateWebDavConfig(WebDavConfig Function(WebDavConfig) edit) =>
+      _updateBackupConfigs(webDav: edit);
+
+  Future<void> updateS3Config(S3Config Function(S3Config) edit) =>
+      _updateBackupConfigs(s3: edit);
+
+  Future<void> setBackupScope(BackupScope scope) => _updateBackupConfigs(
+    webDav: (cfg) => cfg.copyWith(scope: scope),
+    s3: (cfg) => cfg.copyWith(scope: scope),
+  );
+
+  Future<void> _updateBackupConfigs({
+    WebDavConfig Function(WebDavConfig)? webDav,
+    S3Config Function(S3Config)? s3,
+  }) async {
+    if (webDav != null) _webDavWrites++;
+    if (s3 != null) _s3Writes++;
+    final write = _preferences.runExclusiveMutation(() async {
+      await _preferences.load();
+      final current = backupConfigs;
+      await _preferences.setMany({
+        if (webDav != null)
+          _webDavConfigKey: webDav(current.webDav).toJsonString(),
+        if (s3 != null) _s3ConfigKey: s3(current.s3).toJsonString(),
+      });
+    });
     notifyListeners();
-    final prefs = _preferences;
-    await prefs.setString(_s3ConfigKey, jsonEncode(cfg.toJson()));
+    try {
+      await write;
+    } catch (_) {
+      // SQLite errors can contain the bound server credentials.
+      throw const BackupSettingsSaveException();
+    } finally {
+      if (webDav != null) _webDavWrites--;
+      if (s3 != null) _s3Writes--;
+      notifyListeners();
+    }
   }
 
   Future<void> _initSearchConnectivityTests() async {
@@ -2561,7 +2832,7 @@ class SettingsProvider extends ChangeNotifier {
     bool changed = false;
     final knownKeys = _knownProviderKeys();
 
-    // Clean providers order: remove non-existing and dedupe, append new at end.
+    // Preserve the order of saved entries while adding missing presets.
     final nextOrder = <String>[];
     final seen = <String>{};
     for (final k in _providersOrder) {
@@ -2581,7 +2852,13 @@ class SettingsProvider extends ChangeNotifier {
     ];
     for (final k in mergedDefault) {
       if (knownKeys.contains(k) && seen.add(k)) {
-        nextOrder.add(k);
+        final previous = switch (k) {
+          'Sean AI' => nextOrder.indexOf('10dian-API'),
+          'Mumu API' => nextOrder.indexOf('随想AI中转站'),
+          '芯云' => nextOrder.indexOf('Mumu API'),
+          _ => -1,
+        };
+        nextOrder.insert(previous == -1 ? nextOrder.length : previous + 1, k);
         changed = true;
       }
     }
@@ -3100,16 +3377,58 @@ class SettingsProvider extends ChangeNotifier {
   ChatBubbleStyleOverrides _chatBubbleStyleOverrides =
       const ChatBubbleStyleOverrides();
   ChatBubbleStyleOverrides? _userChatBubbleStyleOverrides;
+  ({bool enabled, ChatBubbleStyleOverrides overrides})? _thinkingToolCardStyle;
+
+  bool get canCustomizeThinkingToolCards =>
+      _chatMessageBackgroundStyle != ChatMessageBackgroundStyle.defaultStyle;
+  bool get customizeThinkingToolCards =>
+      _thinkingToolCardStyle?.enabled ?? false;
+
+  Future<void> setCustomizeThinkingToolCards(bool enabled) async {
+    if (enabled == customizeThinkingToolCards) return;
+    await _setThinkingToolCardStyle((
+      enabled: enabled,
+      overrides: _thinkingToolCardStyle?.overrides ?? _chatBubbleStyleOverrides,
+    ));
+  }
+
+  Future<void> resetThinkingToolCardStyle() => _setThinkingToolCardStyle(null);
+
+  Future<void> _setThinkingToolCardStyle(
+    ({bool enabled, ChatBubbleStyleOverrides overrides})? value,
+  ) async {
+    if (_thinkingToolCardStyle == value) return;
+    _thinkingToolCardStyle = value;
+    final write = value == null
+        ? _preferences.remove(_thinkingToolCardStyleKey)
+        : _preferences.setString(
+            _thinkingToolCardStyleKey,
+            jsonEncode({
+              'enabled': value.enabled,
+              'overrides': value.overrides.toJson(),
+            }),
+          );
+    notifyListeners();
+    await write;
+  }
+
   ChatBubbleStyleOverrides get chatBubbleStyleOverrides =>
       _chatBubbleStyleOverrides;
   ChatBubbleStyleOverrides get assistantChatBubbleStyleOverrides =>
       _chatBubbleStyleOverrides;
   ChatBubbleStyleOverrides get userChatBubbleStyleOverrides =>
       _userChatBubbleStyleOverrides ?? _chatBubbleStyleOverrides;
-  ChatBubbleStyleOverrides chatBubbleStyleOverridesFor({
-    required bool isUser,
-  }) =>
-      isUser ? userChatBubbleStyleOverrides : assistantChatBubbleStyleOverrides;
+  ChatBubbleStyleOverrides chatBubbleStyleOverridesFor(
+    ChatBubbleStyleTarget target,
+  ) => switch (target) {
+    ChatBubbleStyleTarget.user => userChatBubbleStyleOverrides,
+    ChatBubbleStyleTarget.assistant => assistantChatBubbleStyleOverrides,
+    ChatBubbleStyleTarget.thinkingToolCard => switch (_thinkingToolCardStyle) {
+      (enabled: true, :final overrides) when canCustomizeThinkingToolCards =>
+        overrides,
+      _ => assistantChatBubbleStyleOverrides,
+    },
+  };
   Future<void> setChatBubbleStyleOverrides(ChatBubbleStyleOverrides v) async {
     final assistantChanged = _chatBubbleStyleOverrides != v;
     final hadUserSplit = _userChatBubbleStyleOverrides != null;
@@ -3128,11 +3447,16 @@ class SettingsProvider extends ChangeNotifier {
     }
   }
 
-  Future<void> setChatBubbleStyleOverridesForRole({
-    required bool isUser,
-    required ChatBubbleStyleOverrides value,
-  }) async {
-    if (isUser) {
+  Future<void> setChatBubbleStyleOverridesFor(
+    ChatBubbleStyleTarget target,
+    ChatBubbleStyleOverrides value,
+  ) async {
+    if (target == ChatBubbleStyleTarget.thinkingToolCard) {
+      if (!customizeThinkingToolCards) return;
+      await _setThinkingToolCardStyle((enabled: true, overrides: value));
+      return;
+    }
+    if (target == ChatBubbleStyleTarget.user) {
       if (_userChatBubbleStyleOverrides == value) return;
       _userChatBubbleStyleOverrides = value;
       notifyListeners();
@@ -3280,6 +3604,8 @@ class SettingsProvider extends ChangeNotifier {
 
   @override
   void dispose() {
+    unawaited(_mediaBalanceSubscription?.cancel());
+    _balanceRefresh?.dispose();
     _backupEncryptionPassword = null;
     ProviderOAuthService.instance.unbind(this);
     _toolSchemaOverridePersistTimer?.cancel();
@@ -3386,6 +3712,29 @@ class SettingsProvider extends ChangeNotifier {
     await prefs.setString(_providerConfigsKey, jsonEncode(map));
   }
 
+  Future<void> setBalanceRefreshInterval(int minutes) async {
+    if (!isBalanceRefreshInterval(minutes)) {
+      throw ArgumentError.value(minutes, 'minutes');
+    }
+    if (_balanceRefreshInterval == minutes) return;
+    _balanceRefreshInterval = minutes;
+    notifyListeners();
+    await _preferences.setInt(
+      BusinessKeyRegistry.balanceRefreshIntervalKey,
+      minutes,
+    );
+  }
+
+  Future<void> setBalanceRefreshOnReply(bool enabled) async {
+    if (_balanceRefreshOnReply == enabled) return;
+    _balanceRefreshOnReply = enabled;
+    notifyListeners();
+    await _preferences.setBool(
+      BusinessKeyRegistry.balanceRefreshOnReplyKey,
+      enabled,
+    );
+  }
+
   Future<void> setModelEnabled(
     String providerKey,
     String modelId,
@@ -3413,7 +3762,11 @@ class SettingsProvider extends ChangeNotifier {
 
   Future<int> deleteModels(String providerKey, Set<String> modelIds) async {
     if (modelIds.isEmpty) return 0;
-    final old = _providerConfigs[providerKey];
+    final old =
+        _providerConfigs[providerKey] ??
+        (_builtInProviderKeys.contains(providerKey)
+            ? getProviderConfig(providerKey)
+            : null);
     if (old == null) return 0;
     final deletedModelIds = old.models
         .where((modelId) => modelIds.contains(modelId))
@@ -3435,10 +3788,16 @@ class SettingsProvider extends ChangeNotifier {
 
     await setProviderConfig(
       providerKey,
-      old.copyWith(models: nextModels, modelOverrides: nextOverrides),
+      old.copyWith(
+        models: nextModels,
+        modelOverrides: nextOverrides,
+        disabledModels: old.disabledModels.difference(deletedModelIds),
+      ),
     );
     for (final modelId in deletedModelIds) {
-      await clearSelectionsForModel(providerKey, modelId);
+      if (_providerConfigs[providerKey]?.models.contains(modelId) != true) {
+        await clearSelectionsForModel(providerKey, modelId);
+      }
     }
     return deletedCount;
   }
@@ -3582,7 +3941,7 @@ class SettingsProvider extends ChangeNotifier {
   /// Used when a provider is disabled or deleted.
   Future<void> clearSelectionsForProvider(String providerKey) async {
     final prefs = _preferences;
-    bool changed = false;
+    bool changed = await _clearCreationSelections(providerKey);
     if (_currentModelProvider == providerKey) {
       _currentModelProvider = null;
       _currentModelId = null;
@@ -3648,7 +4007,7 @@ class SettingsProvider extends ChangeNotifier {
     bool preserveModelPreferences = false,
   }) async {
     final prefs = _preferences;
-    bool changed = false;
+    bool changed = await _clearCreationSelections(providerKey, modelId);
     if (_currentModelProvider == providerKey && _currentModelId == modelId) {
       _currentModelProvider = null;
       _currentModelId = null;
@@ -3724,8 +4083,11 @@ class SettingsProvider extends ChangeNotifier {
   }
 
   Future<void> removeProviderConfig(String key) async {
-    if (!_providerConfigs.containsKey(key)) return;
-    _providerConfigs.remove(key);
+    final removed = _providerConfigs.remove(key);
+    if (removed == null) return;
+    final clearMetadata = ModelListMetadataCache.instance.clearProvider(
+      removed.id,
+    );
     // Remove from order
     _providersOrder = List<String>.from(_providersOrder.where((k) => k != key));
     // Also remove from grouping map
@@ -3734,6 +4096,7 @@ class SettingsProvider extends ChangeNotifier {
 
     // Clear selections referencing this provider to avoid re-creating defaults
     final prefs = _preferences;
+    await _clearCreationSelections(key);
     if (_currentModelProvider == key) {
       _currentModelProvider = null;
       _currentModelId = null;
@@ -3800,6 +4163,7 @@ class SettingsProvider extends ChangeNotifier {
     await prefs.setString(_providerConfigsKey, jsonEncode(map));
     await prefs.setStringList(_providersOrderKey, _providersOrder);
     await prefs.setString(_providerGroupMapKey, jsonEncode(_providerGroupMap));
+    await clearMetadata;
     notifyListeners();
   }
 
@@ -3861,6 +4225,69 @@ class SettingsProvider extends ChangeNotifier {
   }
 
   // Title model and prompt
+  final _creationModelKeys = <CreationModelSlot, String>{};
+  String? creationModelKey(CreationModelSlot slot) => _creationModelKeys[slot];
+  ({String providerKey, String modelId})? creationModel(
+    CreationModelSlot slot,
+  ) {
+    final key = _creationModelKeys[slot];
+    if (key == null) return null;
+    final split = key.indexOf('::');
+    if (split <= 0 || split + 2 >= key.length) return null;
+    return (
+      providerKey: key.substring(0, split),
+      modelId: key.substring(split + 2),
+    );
+  }
+
+  Future<void> setCreationModel(
+    CreationModelSlot slot,
+    ({String providerKey, String modelId})? value,
+  ) async {
+    if (value == null) {
+      _creationModelKeys.remove(slot);
+      await _preferences.remove(slot.settingKey);
+    } else {
+      final key = '${value.providerKey}::${value.modelId}';
+      _creationModelKeys[slot] = key;
+      await _preferences.setString(slot.settingKey, key);
+    }
+    notifyListeners();
+  }
+
+  Future<bool> _clearCreationSelections(
+    String providerKey, [
+    String? modelId,
+  ]) async {
+    var changed = false;
+    for (final slot in CreationModelSlot.values) {
+      final selected = creationModel(slot);
+      if (selected?.providerKey == providerKey &&
+          (modelId == null || selected?.modelId == modelId)) {
+        _creationModelKeys.remove(slot);
+        await _preferences.remove(slot.settingKey);
+        changed = true;
+      }
+    }
+    return changed;
+  }
+
+  static const defaultPromptEnhancePrompt =
+      'Rewrite this prompt for an image or video generation model. Preserve the '
+      'user\'s intent, language, and any quoted text. Add useful visual details '
+      'without changing the subject. If reference images are included, use them '
+      'to clarify the description. Return only the rewritten prompt.\n\n{prompt}';
+
+  String _promptEnhancePrompt = defaultPromptEnhancePrompt;
+  String get promptEnhancePrompt => _promptEnhancePrompt;
+
+  Future<void> setPromptEnhancePrompt(String value) async {
+    final prompt = value.trim();
+    _promptEnhancePrompt = prompt.isEmpty ? defaultPromptEnhancePrompt : prompt;
+    await _preferences.setString(_promptEnhancePromptKey, _promptEnhancePrompt);
+    notifyListeners();
+  }
+
   String? _titleModelProvider;
   String? _titleModelId;
   bool _titleGenerationEnabled = true;
@@ -3952,6 +4379,132 @@ Please translate the <source_text> section:
   String get translatePrompt => _translatePrompt;
   String? _translateTargetLang;
   String? get translateTargetLang => _translateTargetLang;
+  int _translateTargetRevision = 0;
+
+  String? get _savedTranslateTargetLang {
+    final code = _preferences.getString(_translateTargetLangKey)?.trim();
+    return code == null || code.isEmpty ? null : code;
+  }
+
+  List<LanguageOption> _visibleTranslationLanguages = supportedLanguages;
+  List<LanguageOption> get visibleTranslationLanguages =>
+      _visibleTranslationLanguages;
+  List<LanguageOption> _customTranslationLanguages = const [];
+  List<LanguageOption> get customTranslationLanguages =>
+      _customTranslationLanguages;
+
+  static List<LanguageOption> _decodeCustomTranslationLanguages(Object? value) {
+    if (value is! String) return const [];
+    try {
+      final decoded = jsonDecode(value);
+      if (decoded is! Map<String, dynamic>) return const [];
+      return _normalizeCustomTranslationLanguages([
+        for (final entry in decoded.entries)
+          if (entry.value case {
+            'name': final String name,
+            'flag': final String flag,
+          })
+            LanguageOption.custom(name, flag: flag, code: entry.key)
+          else if (entry.value case final String flag)
+            // Preserve the saved code of entries created before names were editable.
+            LanguageOption.custom(
+              entry.key,
+              flag: flag,
+              code: 'custom:${entry.key.trim()}',
+            ),
+      ]);
+    } on FormatException {
+      return const [];
+    }
+  }
+
+  static List<LanguageOption> _normalizeCustomTranslationLanguages(
+    Iterable<LanguageOption> options,
+  ) {
+    final usedNames = {
+      for (final language in supportedLanguages) ...[
+        language.displayName.toLowerCase(),
+        language.nativeName.toLowerCase(),
+      ],
+    };
+    final usedCodes = <String>{};
+    final languages = <LanguageOption>[];
+    for (final option in options) {
+      if (!option.isCustom) continue;
+      final language = LanguageOption.custom(
+        option.displayName,
+        flag: option.flag,
+        code: option.code,
+      );
+      final name = language.displayName.toLowerCase();
+      if (name.isEmpty ||
+          usedNames.contains(name) ||
+          !usedCodes.add(language.code)) {
+        continue;
+      }
+      usedNames.add(name);
+      languages.add(language);
+    }
+    return List.unmodifiable(languages);
+  }
+
+  static List<LanguageOption> _translationLanguagesForCodes(
+    Iterable<String> codes,
+    List<LanguageOption> customLanguages,
+  ) {
+    final byCode = {
+      for (final language in supportedLanguages) language.code: language,
+      for (final language in customLanguages) language.code: language,
+    };
+    return List.unmodifiable([
+      for (final code in codes.toSet())
+        if (byCode[code] case final language?) language,
+    ]);
+  }
+
+  static bool _isMissingCustomTranslationTarget(
+    String? code,
+    List<LanguageOption> customLanguages,
+  ) =>
+      (code?.startsWith('custom:') ?? false) &&
+      !customLanguages.any((language) => language.code == code);
+
+  Future<void> setTranslationLanguages({
+    required Iterable<String> visibleCodes,
+    required Iterable<LanguageOption> customLanguages,
+  }) async {
+    final custom = _normalizeCustomTranslationLanguages(customLanguages);
+    final languages = _translationLanguagesForCodes(visibleCodes, custom);
+    if (languages.isEmpty) return;
+    await loaded;
+    await _preferences.runExclusiveMutation(() async {
+      final savedTarget = _savedTranslateTargetLang;
+      final targetDeleted = _isMissingCustomTranslationTarget(
+        savedTarget,
+        custom,
+      );
+      await _preferences.setMany({
+        _translateCustomLanguagesKey: jsonEncode({
+          for (final language in custom)
+            language.code: {
+              'name': language.displayName,
+              'flag': language.flag,
+            },
+        }),
+        _translateVisibleLanguageCodesKey:
+            listEquals(languages, supportedLanguages)
+            ? const <String>[]
+            : [for (final language in languages) language.code],
+        if (targetDeleted) _translateTargetLangKey: '',
+      });
+      _customTranslationLanguages = custom;
+      _visibleTranslationLanguages = languages;
+      if (_isMissingCustomTranslationTarget(_translateTargetLang, custom)) {
+        _translateTargetLang = targetDeleted ? null : savedTarget;
+      }
+      notifyListeners();
+    });
+  }
 
   Future<void> setTranslateModel(String providerKey, String modelId) async {
     _translateModelProvider = providerKey;
@@ -3980,18 +4533,40 @@ Please translate the <source_text> section:
       setTranslatePrompt(defaultTranslatePrompt);
   Future<void> setTranslateTargetLang(String code) async {
     final trimmed = code.trim();
-    if (trimmed.isEmpty) return;
+    if (trimmed.isEmpty ||
+        _isMissingCustomTranslationTarget(
+          trimmed,
+          _customTranslationLanguages,
+        )) {
+      return;
+    }
     _translateTargetLang = trimmed;
+    final revision = ++_translateTargetRevision;
+    final write = _preferences.runExclusiveMutation(() async {
+      if (_isMissingCustomTranslationTarget(
+        trimmed,
+        _customTranslationLanguages,
+      )) {
+        if (revision == _translateTargetRevision) {
+          _translateTargetLang = _savedTranslateTargetLang;
+          notifyListeners();
+        }
+        return;
+      }
+      await _preferences.setString(_translateTargetLangKey, trimmed);
+    });
     notifyListeners();
-    final prefs = _preferences;
-    await prefs.setString(_translateTargetLangKey, trimmed);
+    await write;
   }
 
   Future<void> resetTranslateTargetLang() async {
     _translateTargetLang = null;
+    _translateTargetRevision++;
+    final write = _preferences.runExclusiveMutation(
+      () => _preferences.remove(_translateTargetLangKey),
+    );
     notifyListeners();
-    final prefs = _preferences;
-    await prefs.remove(_translateTargetLangKey);
+    await write;
   }
 
   // OCR model, prompt and toggle
@@ -4893,6 +5468,15 @@ Requirements:
     return assistant?.reasoning ?? ReasoningRequest.auto;
   }
 
+  bool _desktopFullWidthChat = false;
+  bool get desktopFullWidthChat => _desktopFullWidthChat;
+  Future<void> setDesktopFullWidthChat(bool value) async {
+    if (_desktopFullWidthChat == value) return;
+    _desktopFullWidthChat = value;
+    notifyListeners();
+    await _preferences.setBool(_displayDesktopFullWidthChatKey, value);
+  }
+
   // Display settings: user avatar and model icon visibility
   bool _showUserAvatar = true;
   bool get showUserAvatar => _showUserAvatar;
@@ -5001,6 +5585,28 @@ Requirements:
     await prefs.setBool(_displayShowTokenStatsKey, v);
   }
 
+  TokenFooterPlacement _tokenFooterPlacement = TokenFooterPlacement.corner;
+  TokenFooterPlacement get tokenFooterPlacement => _tokenFooterPlacement;
+  Future<void> setTokenFooterPlacement(TokenFooterPlacement value) async {
+    if (_tokenFooterPlacement == value) return;
+    _tokenFooterPlacement = value;
+    notifyListeners();
+    await _preferences.setString(_tokenFooterPlacementKey, value.name);
+  }
+
+  Set<TokenFooterItem> _tokenFooterItems = const {TokenFooterItem.total};
+  Set<TokenFooterItem> get tokenFooterItems => _tokenFooterItems;
+  Future<void> toggleTokenFooterItem(TokenFooterItem item) async {
+    final items = {..._tokenFooterItems};
+    if (!items.add(item)) items.remove(item);
+    if (items.isEmpty) return;
+    _tokenFooterItems = Set.unmodifiable(items);
+    notifyListeners();
+    await _preferences.setStringList(_tokenFooterItemsKey, [
+      for (final item in items) item.name,
+    ]);
+  }
+
   // Display only: statistics always use the whole turn's usage.
   bool _showTotalTokens = false;
   bool get showTotalTokens => _showTotalTokens;
@@ -5009,6 +5615,22 @@ Requirements:
     _showTotalTokens = v;
     notifyListeners();
     await _preferences.setBool(_displayShowTotalTokensKey, v);
+  }
+
+  // Statistics: the currency costs are shown in, and its exchange rate.
+  UsageCurrency _usageCurrency = const UsageCurrency();
+  UsageCurrency get usageCurrency => _usageCurrency;
+  Future<void> setUsageCurrency(UsageCurrency value) async {
+    _usageCurrency = value;
+    UsageRecorder.instance.currency = value;
+    notifyListeners();
+    await _preferences.setString(_usageCurrencyKey, value.display);
+    final rate = value.cnyPerUsd;
+    if (rate == null) {
+      await _preferences.remove(_usageCnyPerUsdKey);
+    } else {
+      await _preferences.setDouble(_usageCnyPerUsdKey, rate);
+    }
   }
 
   // Display: show thinking-process cards in chat (default on)
@@ -5031,6 +5653,33 @@ Requirements:
     notifyListeners();
     final prefs = _preferences;
     await prefs.setBool(_displayShowToolCardsKey, v);
+  }
+
+  bool _inlineChatImages = false;
+  bool get inlineChatImages => _inlineChatImages;
+  Future<void> setInlineChatImages(bool value) async {
+    if (_inlineChatImages == value) return;
+    _inlineChatImages = value;
+    notifyListeners();
+    await _preferences.setBool(_inlineChatImagesKey, value);
+  }
+
+  bool _showChatImageInfo = true;
+  bool get showChatImageInfo => _showChatImageInfo;
+  Future<void> setShowChatImageInfo(bool value) async {
+    if (_showChatImageInfo == value) return;
+    _showChatImageInfo = value;
+    notifyListeners();
+    await _preferences.setBool(_showChatImageInfoKey, value);
+  }
+
+  bool _showChatImageLink = true;
+  bool get showChatImageLink => _showChatImageLink;
+  Future<void> setShowChatImageLink(bool value) async {
+    if (_showChatImageLink == value) return;
+    _showChatImageLink = value;
+    notifyListeners();
+    await _preferences.setBool(_showChatImageLinkKey, value);
   }
 
   // Display: files produced by tools at the bottom of assistant messages.
@@ -5281,6 +5930,20 @@ Requirements:
     notifyListeners();
     final prefs = _preferences;
     await prefs.setInt(_displayLongPasteAsFileThresholdKey, next);
+  }
+
+  int _textAttachmentLimitMiB = TextAttachmentLimit.defaultMiB;
+  int get textAttachmentLimitMiB => _textAttachmentLimitMiB;
+  int get textAttachmentLimitBytes =>
+      _textAttachmentLimitMiB * TextAttachmentLimit.bytesPerMiB;
+  Future<void> setTextAttachmentLimitMiB(int value) async {
+    if (!TextAttachmentLimit.isValidMiB(value) ||
+        value == _textAttachmentLimitMiB) {
+      return;
+    }
+    _textAttachmentLimitMiB = value;
+    notifyListeners();
+    await _preferences.setInt(_textAttachmentLimitMiBKey, value);
   }
 
   // Desktop: send shortcut (Enter or Ctrl/Cmd+Enter)
@@ -5539,6 +6202,15 @@ Requirements:
     await prefs.setBool(_displayEnableMathRenderingKey, v);
   }
 
+  ChatMathFont _chatMathFont = ChatMathFont.standard;
+  ChatMathFont get chatMathFont => _chatMathFont;
+  Future<void> setChatMathFont(ChatMathFont font) async {
+    if (_chatMathFont == font) return;
+    _chatMathFont = font;
+    notifyListeners();
+    await _preferences.setString(_chatMathFontKey, font.name);
+  }
+
   // Display: opt in to the previous inline code appearance.
   bool _useLegacyInlineCodeStyle = false;
   bool get useLegacyInlineCodeStyle => _useLegacyInlineCodeStyle;
@@ -5557,6 +6229,15 @@ Requirements:
     _useLegacyCodeBlockStyle = value;
     notifyListeners();
     await _preferences.setBool(_displayUseLegacyCodeBlockStyleKey, value);
+  }
+
+  bool _useLegacyDetailsBlockStyle = false;
+  bool get useLegacyDetailsBlockStyle => _useLegacyDetailsBlockStyle;
+  Future<void> setUseLegacyDetailsBlockStyle(bool value) async {
+    if (_useLegacyDetailsBlockStyle == value) return;
+    _useLegacyDetailsBlockStyle = value;
+    notifyListeners();
+    await _preferences.setBool(_displayUseLegacyDetailsBlockStyleKey, value);
   }
 
   // Display: render user messages with Markdown
@@ -5783,6 +6464,19 @@ Requirements:
     await prefs.setBool(_displayDesktopAutoSwitchTopicsKey, v);
   }
 
+  bool _desktopShowWindowPinButton = false;
+  bool get desktopShowWindowPinButton => _desktopShowWindowPinButton;
+  Future<void> setDesktopShowWindowPinButton(bool value) async {
+    if (_desktopShowWindowPinButton == value) return;
+    _desktopShowWindowPinButton = value;
+    notifyListeners();
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setBool(
+      BusinessKeyRegistry.desktopShowWindowPinButtonKey,
+      value,
+    );
+  }
+
   bool _linuxHideTitleBar = false;
   bool get linuxHideTitleBar => _linuxHideTitleBar;
   Future<void> setLinuxHideTitleBar(bool value) async {
@@ -5966,18 +6660,98 @@ Requirements:
     await prefs.setBool(_displayHapticsOnCardTapKey, v);
   }
 
-  // Display: show app updates notification
-  bool _showAppUpdates = true;
-  bool get showAppUpdates => _showAppUpdates;
-  Future<void> setShowAppUpdates(bool v) async {
-    if (_showAppUpdates == v) return;
-    _showAppUpdates = v;
+  // Check for a software update once at startup.
+  bool _autoCheckAppUpdates = true;
+  bool get autoCheckAppUpdates => _autoCheckAppUpdates;
+  Future<void> setAutoCheckAppUpdates(bool v) async {
+    if (_autoCheckAppUpdates == v) return;
+    _autoCheckAppUpdates = v;
     notifyListeners();
     final prefs = _preferences;
-    await prefs.setBool(_displayShowAppUpdatesKey, v);
+    await prefs.setBool(_autoCheckAppUpdatesKey, v);
   }
 
-  // Display: keep sidebar open when selecting assistant (mobile)
+  // Sidebar layout and entry preferences.
+  SidebarLayout _mobileSidebarLayout = SidebarPreset.current.layout;
+  SidebarLayout get mobileSidebarLayout => _mobileSidebarLayout;
+  Future<void> setMobileSidebarLayout(SidebarLayout layout) async {
+    if (layout.style == _mobileSidebarLayout.style &&
+        listEquals(layout.order, _mobileSidebarLayout.order)) {
+      return;
+    }
+    _mobileSidebarLayout = layout;
+    notifyListeners();
+    await _preferences.setMany({
+      BusinessKeyRegistry.mobileSidebarStyleKey: layout.style.name,
+      BusinessKeyRegistry.mobileSidebarBlockOrderKey: [
+        for (final block in layout.order) block.id,
+      ],
+    });
+  }
+
+  Map<SidebarEntry, SidebarVisibility> _mobileSidebarEntries =
+      defaultMobileSidebarEntries;
+  Map<SidebarEntry, SidebarVisibility> get mobileSidebarEntries =>
+      _mobileSidebarEntries;
+  Future<void> setMobileSidebarEntries(
+    Map<SidebarEntry, SidebarVisibility> entries,
+  ) async {
+    _mobileSidebarEntries = Map.unmodifiable(entries);
+    notifyListeners();
+    await _preferences.setString(
+      BusinessKeyRegistry.mobileSidebarEntriesKey,
+      encodeSidebarEntries(entries),
+    );
+  }
+
+  Map<SidebarEntry, SidebarVisibility> _desktopRailEntries =
+      defaultDesktopSidebarEntries;
+  Map<SidebarEntry, SidebarVisibility> get desktopRailEntries =>
+      _desktopRailEntries;
+  Future<void> setDesktopRailEntries(
+    Map<SidebarEntry, SidebarVisibility> entries,
+  ) async {
+    _desktopRailEntries = Map.unmodifiable(entries);
+    notifyListeners();
+    await _preferences.setString(
+      BusinessKeyRegistry.desktopRailEntriesKey,
+      encodeSidebarEntries(entries),
+    );
+  }
+
+  bool _mediaEntrySeen = false;
+  bool get mediaEntrySeen => _mediaEntrySeen;
+  Future<void> markMediaEntrySeen() async {
+    if (_mediaEntrySeen) return;
+    _mediaEntrySeen = true;
+    notifyListeners();
+    await _preferences.setBool(BusinessKeyRegistry.mediaEntrySeenKey, true);
+  }
+
+  bool _showSidebarCustomizeInMore = true;
+  bool get showSidebarCustomizeInMore => _showSidebarCustomizeInMore;
+  Future<void> setShowSidebarCustomizeInMore(bool value) async {
+    if (value == _showSidebarCustomizeInMore) return;
+    _showSidebarCustomizeInMore = value;
+    notifyListeners();
+    await _preferences.setBool(
+      BusinessKeyRegistry.mobileSidebarShowCustomizeKey,
+      value,
+    );
+  }
+
+  bool _hideSidebarSingleAssistant = false;
+  bool get hideSidebarSingleAssistant => _hideSidebarSingleAssistant;
+  Future<void> setHideSidebarSingleAssistant(bool value) async {
+    if (value == _hideSidebarSingleAssistant) return;
+    _hideSidebarSingleAssistant = value;
+    notifyListeners();
+    await _preferences.setBool(
+      BusinessKeyRegistry.mobileSidebarHideSingleAssistantKey,
+      value,
+    );
+  }
+
   bool _keepSidebarOpenOnAssistantTap = false;
   bool get keepSidebarOpenOnAssistantTap => _keepSidebarOpenOnAssistantTap;
   Future<void> setKeepSidebarOpenOnAssistantTap(bool v) async {
@@ -6121,8 +6895,26 @@ Requirements:
     return true;
   }
 
+  Future<void> updateSearchService(
+    SearchServiceOptions service, {
+    required AvatarConfig? avatar,
+  }) async {
+    final index = _searchServices.indexWhere((item) => item.id == service.id);
+    if (index < 0) return;
+    if (avatar == null) {
+      _searchServiceAvatars.remove(service.id);
+    } else {
+      _searchServiceAvatars[service.id] = avatar;
+    }
+    final services = List<SearchServiceOptions>.of(_searchServices);
+    services[index] = service;
+    await setSearchServices(services);
+  }
+
   Future<void> setSearchServices(List<SearchServiceOptions> services) async {
     _searchServices = List.from(services);
+    final serviceIds = _searchServices.map((service) => service.id).toSet();
+    _searchServiceAvatars.removeWhere((id, _) => !serviceIds.contains(id));
     final nextFetchMode = WebFetchService.effectiveMode(
       _webFetchMode,
       _searchServices,
@@ -6138,7 +6930,14 @@ Requirements:
     final prefs = _preferences;
     await prefs.setString(
       _searchServicesKey,
-      jsonEncode(_searchServices.map((e) => e.toJson()).toList()),
+      jsonEncode([
+        for (final service in _searchServices)
+          {
+            ...service.toJson(),
+            if (_searchServiceAvatars[service.id] case final avatar?)
+              'avatar': avatar.toJson(),
+          },
+      ]),
     );
     await prefs.setInt(_searchSelectedKey, _searchServiceSelected);
     if (resetFetchMode) await prefs.setString(_webFetchModeKey, _webFetchMode);
@@ -6237,10 +7036,14 @@ Requirements:
     copy._customThemes = _customThemes;
     copy._selectedCustomThemeId = _selectedCustomThemeId;
     copy._providerConfigs = _providerConfigs;
+    copy._balanceRefreshInterval = _balanceRefreshInterval;
+    copy._balanceRefreshOnReply = _balanceRefreshOnReply;
     copy._pinnedModels.addAll(_pinnedModels);
     copy._currentModelProvider = _currentModelProvider;
     copy._currentModelId = _currentModelId;
     copy._perChatModelEnabled = _perChatModelEnabled;
+    copy._creationModelKeys.addAll(_creationModelKeys);
+    copy._promptEnhancePrompt = _promptEnhancePrompt;
     copy._titleModelProvider = _titleModelProvider;
     copy._titleModelId = _titleModelId;
     copy._titleGenerationEnabled = _titleGenerationEnabled;
@@ -6266,6 +7069,8 @@ Requirements:
     copy._translateModelId = _translateModelId;
     copy._translatePrompt = _translatePrompt;
     copy._translateTargetLang = _translateTargetLang;
+    copy._visibleTranslationLanguages = _visibleTranslationLanguages;
+    copy._customTranslationLanguages = _customTranslationLanguages;
     copy._ocrModelProvider = _ocrModelProvider;
     copy._ocrModelId = _ocrModelId;
     copy._ocrPrompt = _ocrPrompt;
@@ -6306,19 +7111,26 @@ Requirements:
     copy._memoryMigratePromptEn = _memoryMigratePromptEn;
     copy._memoryMigrationBatchSize = _memoryMigrationBatchSize;
     copy._memoryInjectionMaxItems = _memoryInjectionMaxItems;
+    copy._desktopFullWidthChat = _desktopFullWidthChat;
     copy._showUserAvatar = _showUserAvatar;
     copy._showModelIcon = _showModelIcon;
     copy._showModelNameTimestamp = _showModelNameTimestamp;
     copy._showTokenStats = _showTokenStats;
     copy._showTotalTokens = _showTotalTokens;
+    copy._tokenFooterPlacement = _tokenFooterPlacement;
+    copy._tokenFooterItems = _tokenFooterItems;
     copy._showUserNameTimestamp = _showUserNameTimestamp;
     copy._showUserMessageActions = _showUserMessageActions;
     copy._showUserName = _showUserName;
     copy._showUserTimestamp = _showUserTimestamp;
     copy._showModelName = _showModelName;
     copy._showModelTimestamp = _showModelTimestamp;
+    copy._usageCurrency = _usageCurrency;
     copy._showThinkingCards = _showThinkingCards;
     copy._showToolCards = _showToolCards;
+    copy._inlineChatImages = _inlineChatImages;
+    copy._showChatImageInfo = _showChatImageInfo;
+    copy._showChatImageLink = _showChatImageLink;
     copy._showProducedFiles = _showProducedFiles;
     copy._showReasoningLevelBadge = _showReasoningLevelBadge;
     copy._iosNativeSelectionMenuEnabled = _iosNativeSelectionMenuEnabled;
@@ -6344,8 +7156,14 @@ Requirements:
     copy._hapticsIosSwitch = _hapticsIosSwitch;
     copy._hapticsOnListItemTap = _hapticsOnListItemTap;
     copy._hapticsOnCardTap = _hapticsOnCardTap;
-    copy._showAppUpdates = _showAppUpdates;
+    copy._autoCheckAppUpdates = _autoCheckAppUpdates;
     copy._keepSidebarOpenOnAssistantTap = _keepSidebarOpenOnAssistantTap;
+    copy._mobileSidebarLayout = _mobileSidebarLayout;
+    copy._mobileSidebarEntries = _mobileSidebarEntries;
+    copy._desktopRailEntries = _desktopRailEntries;
+    copy._mediaEntrySeen = _mediaEntrySeen;
+    copy._showSidebarCustomizeInMore = _showSidebarCustomizeInMore;
+    copy._hideSidebarSingleAssistant = _hideSidebarSingleAssistant;
     copy._keepSidebarOpenOnTopicTap = _keepSidebarOpenOnTopicTap;
     copy._keepAssistantListExpandedOnSidebarClose =
         _keepAssistantListExpandedOnSidebarClose;
@@ -6363,6 +7181,7 @@ Requirements:
     copy._newChatAfterDelete = _newChatAfterDelete;
     copy._longPasteAsFile = _longPasteAsFile;
     copy._longPasteAsFileThreshold = _longPasteAsFileThreshold;
+    copy._textAttachmentLimitMiB = _textAttachmentLimitMiB;
     copy._mobileBackground = _mobileBackground;
     copy._desktopSendShortcut = _desktopSendShortcut;
     copy._desktopMessageNavButtonsMode = _desktopMessageNavButtonsMode;
@@ -6372,8 +7191,10 @@ Requirements:
     copy._autoScrollEnabled = _autoScrollEnabled;
     copy._enableDollarLatex = _enableDollarLatex;
     copy._enableMathRendering = _enableMathRendering;
+    copy._chatMathFont = _chatMathFont;
     copy._useLegacyInlineCodeStyle = _useLegacyInlineCodeStyle;
     copy._useLegacyCodeBlockStyle = _useLegacyCodeBlockStyle;
+    copy._useLegacyDetailsBlockStyle = _useLegacyDetailsBlockStyle;
     copy._enableUserMarkdown = _enableUserMarkdown;
     copy._enableReasoningMarkdown = _enableReasoningMarkdown;
     copy._enableAssistantMarkdown = _enableAssistantMarkdown;
@@ -6385,6 +7206,7 @@ Requirements:
     copy._collapseLongUserMessageChars = _collapseLongUserMessageChars;
     copy._desktopAutoSwitchTopics = _desktopAutoSwitchTopics;
     copy._linuxHideTitleBar = _linuxHideTitleBar;
+    copy._desktopShowWindowPinButton = _desktopShowWindowPinButton;
     copy._desktopAutostartEnabled = _desktopAutostartEnabled;
     copy._desktopAutostartSupported = _desktopAutostartSupported;
     copy._desktopAutostartHidden = _desktopAutostartHidden;
@@ -6400,6 +7222,7 @@ Requirements:
     copy._chatMessageBackgroundStyle = _chatMessageBackgroundStyle;
     copy._chatBubbleStyleOverrides = _chatBubbleStyleOverrides;
     copy._userChatBubbleStyleOverrides = _userChatBubbleStyleOverrides;
+    copy._thinkingToolCardStyle = _thinkingToolCardStyle;
     copy._toolSchemaOverrides = Map<String, ToolSchemaOverride>.from(
       _toolSchemaOverrides,
     );
@@ -6637,6 +7460,22 @@ class ProviderConfig {
   final DateTime? oauthModelsSyncedAt;
   final String? oauthModelsClientVersion;
   bool get isOAuth => oauthProvider != null;
+  ProviderKind get kind => classify(id, explicitType: providerType);
+  bool get isFal => id == 'fal' || usesOfficialFalQueue;
+
+  // Shared configurations receive a new provider ID when imported.
+  late final bool usesOfficialFalQueue =
+      !isOAuth &&
+      (providerType == null || providerType == ProviderKind.openai) &&
+      _isOfficialFalOrigin(baseUrl);
+
+  static bool _isOfficialFalOrigin(String baseUrl) {
+    final base = Uri.tryParse(baseUrl);
+    return base?.scheme == 'https' &&
+        base?.host == 'queue.fal.run' &&
+        base?.port == 443;
+  }
+
   final String baseUrl;
   final bool autoVersionDisabled;
   final ProviderKind?
@@ -6644,6 +7483,11 @@ class ProviderConfig {
   final String? chatPath; // openai only
   final bool? useResponseApi; // openai only
   final bool promptCacheKeyEnabled; // openai only
+  // Statistics: what this provider bills against the model's list price, and
+  // what one unit of its credit cost, in the currency it was paid in.
+  final double priceRate;
+  final double? topUpRate;
+  final String? topUpCurrency;
   final bool? vertexAI; // google only
   final String? location; // google vertex ai only
   final String? projectId; // google vertex ai only
@@ -6716,6 +7560,8 @@ class ProviderConfig {
   final String balanceMethod;
   final List<Map<String, String>> balanceHeaders;
   final String balanceBody;
+  final int? balanceRefreshInterval;
+  final bool? balanceRefreshOnReply;
   // Anthropic/OpenRouter Claude prompt caching for stable system prompts.
   final bool? claudePromptCachingEnabled;
   final String? claudePromptCachingTtl;
@@ -6776,6 +7622,9 @@ class ProviderConfig {
     this.chatPath,
     this.useResponseApi,
     this.promptCacheKeyEnabled = false,
+    this.priceRate = 1,
+    this.topUpRate,
+    this.topUpCurrency,
     this.vertexAI,
     this.location,
     this.projectId,
@@ -6805,6 +7654,8 @@ class ProviderConfig {
     this.balanceMethod = 'GET',
     this.balanceHeaders = const [],
     this.balanceBody = '',
+    this.balanceRefreshInterval,
+    this.balanceRefreshOnReply,
     this.claudePromptCachingEnabled = false,
     this.claudePromptCachingTtl = claudePromptCachingTtl5m,
   });
@@ -6837,6 +7688,9 @@ class ProviderConfig {
     String? chatPath,
     bool? useResponseApi,
     bool? promptCacheKeyEnabled,
+    double? priceRate,
+    Object? topUpRate = _sentinel,
+    Object? topUpCurrency = _sentinel,
     bool? vertexAI,
     String? location,
     String? projectId,
@@ -6866,6 +7720,8 @@ class ProviderConfig {
     String? balanceMethod,
     List<Map<String, String>>? balanceHeaders,
     String? balanceBody,
+    Object? balanceRefreshInterval = _sentinel,
+    Object? balanceRefreshOnReply = _sentinel,
     bool? claudePromptCachingEnabled,
     String? claudePromptCachingTtl,
   }) => ProviderConfig(
@@ -6887,6 +7743,13 @@ class ProviderConfig {
     chatPath: chatPath ?? this.chatPath,
     useResponseApi: useResponseApi ?? this.useResponseApi,
     promptCacheKeyEnabled: promptCacheKeyEnabled ?? this.promptCacheKeyEnabled,
+    priceRate: priceRate ?? this.priceRate,
+    topUpRate: identical(topUpRate, _sentinel)
+        ? this.topUpRate
+        : topUpRate as double?,
+    topUpCurrency: identical(topUpCurrency, _sentinel)
+        ? this.topUpCurrency
+        : topUpCurrency as String?,
     vertexAI: vertexAI ?? this.vertexAI,
     location: location ?? this.location,
     projectId: projectId ?? this.projectId,
@@ -6921,6 +7784,12 @@ class ProviderConfig {
     balanceMethod: balanceMethod ?? this.balanceMethod,
     balanceHeaders: balanceHeaders ?? this.balanceHeaders,
     balanceBody: balanceBody ?? this.balanceBody,
+    balanceRefreshInterval: identical(balanceRefreshInterval, _sentinel)
+        ? this.balanceRefreshInterval
+        : balanceRefreshInterval as int?,
+    balanceRefreshOnReply: identical(balanceRefreshOnReply, _sentinel)
+        ? this.balanceRefreshOnReply
+        : balanceRefreshOnReply as bool?,
     claudePromptCachingEnabled:
         claudePromptCachingEnabled ?? this.claudePromptCachingEnabled,
     claudePromptCachingTtl:
@@ -6945,6 +7814,9 @@ class ProviderConfig {
     'chatPath': chatPath,
     'useResponseApi': useResponseApi,
     'promptCacheKeyEnabled': promptCacheKeyEnabled,
+    if (priceRate != 1) 'priceRate': priceRate,
+    if (topUpRate != null) 'topUpRate': topUpRate,
+    if (topUpCurrency != null) 'topUpCurrency': topUpCurrency,
     'vertexAI': vertexAI,
     'location': location,
     'projectId': projectId,
@@ -6974,6 +7846,10 @@ class ProviderConfig {
     'balanceMethod': balanceMethod,
     'balanceHeaders': balanceHeaders,
     'balanceBody': balanceBody,
+    if (balanceRefreshInterval != null)
+      'balanceRefreshInterval': balanceRefreshInterval,
+    if (balanceRefreshOnReply != null)
+      'balanceRefreshOnReply': balanceRefreshOnReply,
     'claudePromptCachingEnabled': claudePromptCachingEnabled,
     'claudePromptCachingTtl': resolveClaudePromptCachingTtl(
       claudePromptCachingTtl,
@@ -7008,6 +7884,9 @@ class ProviderConfig {
     chatPath: json['chatPath'] as String?,
     useResponseApi: json['useResponseApi'] as bool?,
     promptCacheKeyEnabled: json['promptCacheKeyEnabled'] as bool? ?? false,
+    priceRate: (json['priceRate'] as num?)?.toDouble() ?? 1,
+    topUpRate: (json['topUpRate'] as num?)?.toDouble(),
+    topUpCurrency: json['topUpCurrency'] as String?,
     vertexAI: json['vertexAI'] as bool?,
     location: json['location'] as String?,
     projectId: json['projectId'] as String?,
@@ -7061,6 +7940,11 @@ class ProviderConfig {
             .toList() ??
         const [],
     balanceBody: json['balanceBody'] as String? ?? '',
+    balanceRefreshInterval:
+        isBalanceRefreshInterval(json['balanceRefreshInterval'])
+        ? json['balanceRefreshInterval'] as int
+        : null,
+    balanceRefreshOnReply: json['balanceRefreshOnReply'] as bool?,
     claudePromptCachingEnabled:
         json['claudePromptCachingEnabled'] as bool? ?? false,
     claudePromptCachingTtl: resolveClaudePromptCachingTtl(
@@ -7103,6 +7987,12 @@ class ProviderConfig {
 
   static String _defaultBase(String key) {
     final k = key.toLowerCase();
+    if (k == 'fal') return 'https://queue.fal.run';
+    if (k == 'modelscope') return 'https://api-inference.modelscope.cn/v1';
+    if (k == 'byteplus') {
+      return 'https://ark.ap-southeast.bytepluses.com/api/v3';
+    }
+    if (k == 'replicate') return 'https://api.replicate.com/v1';
     if (k.contains('tensdaq')) return 'https://tensdaq-api.x-aio.com/v1';
     if (k.contains('kelivoin')) return 'https://api.psycheas.top/v1';
     if (k.contains('openrouter')) return 'https://openrouter.ai/api/v1';
@@ -7110,6 +8000,9 @@ class ProviderConfig {
     if (k.contains('aihubmix')) return 'https://aihubmix.com/v1';
     if (k.contains('sta1n')) return 'https://sta1n.ai/v1';
     if (k.contains('10dian')) return 'https://api.10dianai.com/v1';
+    if (k == 'sean ai') return 'https://speed.toter.me/v1';
+    if (k == 'mumu api') return 'https://api.mutoken.top/v1';
+    if (k == '芯云') return 'https://xinyuntoken.com/v1';
     if (k.contains('随想')) return 'https://sui-xiang.com/v1';
     if (k.contains('marucode') || k.contains('muteki')) {
       return 'https://api.muteki.site/v1';
@@ -7125,8 +8018,8 @@ class ProviderConfig {
       return 'https://api.moonshot.cn/v1';
     }
     if (k.contains('silicon')) return 'https://api.siliconflow.cn/v1';
-    if (k.contains('grok') || k.contains('x.ai') || k.contains('xai')) {
-      return 'https://api.x.ai/v1';
+    if (k == 'grok' || k == 'x.ai' || k == 'xai') {
+      return OAuthProvider.grok.baseUrl;
     }
     if (k.contains('deepseek')) return 'https://api.deepseek.com/v1';
     if (RegExp(r'zhipu|智谱|glm').hasMatch(k)) {
@@ -7150,6 +8043,7 @@ class ProviderConfig {
       if (s.contains('silicon')) return true;
       if (s.contains('openrouter')) return true;
       if (s.contains('kelivoin')) return true;
+      if (s == 'sean ai') return true;
       return false; // others disabled by default
     }
 
@@ -7275,8 +8169,33 @@ class ProviderConfig {
           providerType: ProviderKind.openai,
           chatPath: '/chat/completions',
           useResponseApi: lowerKey == 'marucode',
-          models: const [],
-          modelOverrides: const {},
+          models: switch (lowerKey) {
+            'sean ai' => const [
+              'deepseek-v4.1-flash',
+              'deepseek-v4-pro',
+              'gemini-3.1-pro',
+              '入梦 Flash',
+            ],
+            'fal' => falModels.keys.toList(),
+            'modelscope' => modelScopeCreationModels,
+            'replicate' => [
+              for (final model in ReplicateMediaModel.values) model.id,
+            ],
+            _ => const [],
+          },
+          autoVersionDisabled: lowerKey == 'fal',
+          avatarType: lowerKey == 'fal' ? 'icon' : null,
+          avatarValue: lowerKey == 'fal' ? 'assets/icons/fal-color.svg' : null,
+          modelOverrides: lowerKey == 'sean ai'
+              ? const {
+                  '入梦 Flash': {
+                    'type': 'chat',
+                    'input': ['text', 'image'],
+                    'output': ['text'],
+                    'abilities': ['tool', 'reasoning'],
+                  },
+                }
+              : const {},
           proxyEnabled: false,
           proxyHost: '',
           proxyPort: '8080',

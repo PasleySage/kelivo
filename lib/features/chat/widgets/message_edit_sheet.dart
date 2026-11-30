@@ -170,7 +170,7 @@ class _MessageEditSheetState extends State<_MessageEditSheet> {
               ),
               const SizedBox(height: 12),
               Expanded(
-child: Align(
+                child: Align(
                   alignment: Alignment.topCenter,
                   child: MediaQuery(
                     data: mqData.copyWith(

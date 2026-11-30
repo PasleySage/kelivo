@@ -1,8 +1,7 @@
+import '../../../core/models/usage_event.dart';
 import '../../../core/models/native_compaction.dart';
 import '../../../core/models/provider_oauth.dart';
 import '../../../core/models/carried_original.dart';
-import '../../../core/services/api/providers/openai/responses_request.dart';
-import '../../../core/services/api/request_history_context.dart';
 import '../../../core/services/api/native_compaction_context.dart';
 import 'package:flutter/foundation.dart' show listEquals;
 import '../../../core/models/message_part.dart';
@@ -161,6 +160,9 @@ class HomeViewModel extends ChangeNotifier {
     _chatService.contextCompression.estimateCandidate =
         _estimateCompressedContext;
     _chatService.contextCompression.addListener(_onCompressionChanged);
+    _removedImageSubscription = _chatService.removedImageRevisions.listen(
+      _refreshRemovedImage,
+    );
     _chatService.contextCompression.onContextChangeFinished = (id, applied) {
       if (!applied && _queuedInputs.containsKey(id)) {
         if (_pausedQueuedInputs.add(id)) {
@@ -294,8 +296,50 @@ class HomeViewModel extends ChangeNotifier {
     notifyListeners();
   }
 
+  late final StreamSubscription<Set<String>> _removedImageSubscription;
+  bool _disposed = false;
+
+  Future<void> _refreshRemovedImage(Set<String> changed) async {
+    final visible = {
+      for (final message in _chatController.messages)
+        if (changed.contains(message.id)) message.id: message,
+    };
+    if (visible.isEmpty) return;
+    try {
+      final loaded = await _chatService.loadMessagesByIds(
+        visible.keys.toList(),
+      );
+      if (_disposed) return;
+      final updated = {for (final message in loaded) message.id: message};
+      var replaced = false;
+      for (final (index, old) in _chatController.messages.indexed) {
+        final next = updated[old.id];
+        if (next == null || !identical(visible[old.id], old)) continue;
+        _chatController.messages[index] = next;
+        if (next.role == 'assistant') {
+          _streamController.restoreToolParts(
+            next.id,
+            (_) => _chatService.getToolEventsForMessage(next),
+          );
+        }
+        replaced = true;
+      }
+      if (replaced) {
+        _chatController.invalidateCache();
+        notifyListeners();
+      }
+    } catch (error) {
+      FlutterLogger.log(
+        'Could not refresh deleted image: ${error.runtimeType}',
+        tag: 'StorageAttachments',
+      );
+    }
+  }
+
   @override
   void dispose() {
+    _disposed = true;
+    _removedImageSubscription.cancel();
     _chatService.contextCompression.removeListener(_onCompressionChanged);
     _chatService.contextCompression.isConversationBusy = null;
     _chatService.contextCompression.isInputPaused = null;
@@ -328,6 +372,7 @@ class HomeViewModel extends ChangeNotifier {
 
   /// Called when streaming finishes (UI may show notification).
   void Function(String conversationId)? onStreamFinished;
+  VoidCallback? onConversationIdle;
 
   /// Completes once downstream work has taken over background execution.
   FutureOr<void> Function(ChatMessage message)? onAssistantMessageFinished;
@@ -403,6 +448,7 @@ class HomeViewModel extends ChangeNotifier {
   void _onLoadingChanged(String conversationId, bool loading) {
     notifyListeners();
     if (!loading) {
+      onConversationIdle?.call();
       _chatService.contextCompression.resumeIfReady(conversationId);
       unawaited(_drainQueuedInputIfReady(conversationId));
     }
@@ -411,8 +457,15 @@ class HomeViewModel extends ChangeNotifier {
   void _onContentUpdated(String messageId, String content, int totalTokens) {
     final index = messages.indexWhere((m) => m.id == messageId);
     if (index != -1) {
+      final message = messages[index];
+      final sameText =
+          message.parts.whereType<TextPart>().singleOrNull?.text == content;
+      if (sameText && message.totalTokens == totalTokens) return;
       _chatController.replaceMessageSnapshot(
-        messages[index].copyWith(content: content, totalTokens: totalTokens),
+        message.copyWith(
+          content: sameText ? null : content,
+          totalTokens: totalTokens,
+        ),
       );
       // NOTE: Do NOT call notifyListeners() here!
       // Streaming content updates are now handled by StreamingContentNotifier
@@ -694,7 +747,6 @@ class HomeViewModel extends ChangeNotifier {
       quotes: input.quotes,
       imagePaths: List<String>.of(input.imagePaths),
       documents: List<DocumentAttachment>.of(input.documents),
-      allowImagesApiRouting: input.allowImagesApiRouting,
       uiContext: input.uiContext,
       draftSubmission: input.draftSubmission,
     );
@@ -746,7 +798,6 @@ class HomeViewModel extends ChangeNotifier {
   Future<bool> regenerateAtMessage(
     ChatMessage message, {
     bool assistantAsNewReply = false,
-    bool allowImagesApiRouting = true,
     bool omitImages = false,
     String? expectedContextState,
   }) async {
@@ -773,7 +824,6 @@ class HomeViewModel extends ChangeNotifier {
       conversation: conversation,
       assistantOverride: assistant,
       assistantAsNewReply: assistantAsNewReply,
-      allowImagesApiRouting: allowImagesApiRouting,
     );
 
     if (!result.success) {
@@ -791,9 +841,8 @@ class HomeViewModel extends ChangeNotifier {
   }
 
   Future<bool> continueAssistantMessageAfterToolAnswer(
-    ChatMessage message, {
-    bool allowImagesApiRouting = true,
-  }) async {
+    ChatMessage message,
+  ) async {
     final conversation = currentConversation;
     if (conversation == null) {
       return false;
@@ -805,7 +854,6 @@ class HomeViewModel extends ChangeNotifier {
     final result = await _chatActions.continueAssistantMessageAfterToolAnswer(
       message: message,
       conversation: conversation,
-      allowImagesApiRouting: allowImagesApiRouting,
     );
 
     if (!result.success) {
@@ -824,7 +872,10 @@ class HomeViewModel extends ChangeNotifier {
   /// Cancel the active streaming.
   Future<void> cancelStreaming() async {
     final id = currentConversation?.id;
-    await _chatActions.cancelStreaming(currentConversation);
+    await _chatActions.cancelStreaming(
+      currentConversation,
+      userRequested: true,
+    );
     if (id != null) {
       _chatService.contextCompression.resumeIfReady(id);
       unawaited(_drainQueuedInputIfReady(id));
@@ -1159,10 +1210,32 @@ class HomeViewModel extends ChangeNotifier {
     return PreparedConversationSwitch(conversation: convo, window: window);
   }
 
-  /// Commit phase of an animated conversation switch: installs a snapshot
-  /// previously fetched by [prepareConversationSwitch].
-  void commitConversationSwitch(PreparedConversationSwitch prepared) {
+  /// Installs the prepared window while the switch still owns the UI.
+  Future<bool> commitConversationSwitch(
+    PreparedConversationSwitch? prepared, {
+    required bool Function() isCurrent,
+  }) async {
+    while (prepared != null && isCurrent()) {
+      final id = prepared.conversation.id;
+      if (_chatService.getCompleteConversation(id) == null) return false;
+      final page = prepared.window.page;
+      if (page == null || _chatService.isTimelinePageCurrent(page)) {
+        _commitConversationSwitch(prepared);
+        return true;
+      }
+
+      // A background reply can finish after the window was read and before
+      // this switch is ready to display it. Reload the complete reply.
+      prepared = await prepareConversationSwitch(id);
+    }
+    return false;
+  }
+
+  void _commitConversationSwitch(PreparedConversationSwitch prepared) {
     final id = prepared.conversation.id;
+    // Capture the outgoing reply while its window is still installed. The
+    // target is ready to show even if the checkpoint writer is busy.
+    _chatActions.saveProgressOnNavigation(currentConversation);
     _chatService.setCurrentConversation(id);
     _syncContextUsageConversation(id);
     _chatController.commitConversationWindow(
@@ -1245,14 +1318,12 @@ class HomeViewModel extends ChangeNotifier {
     );
     notifyListeners();
 
-if (restoringEntry) return conversation;
+    if (restoringEntry) return conversation;
 
     // Inject assistant preset messages (as system/user messages)
     try {
       final presets = ap.getPresetMessagesForAssistant(a?.id);
-      final allMessages = <Map<String, String>>[
-        ...presets,
-      ];
+      final allMessages = <Map<String, String>>[...presets];
       if (allMessages.isNotEmpty && currentConversation != null) {
         final injected = <ChatMessage>[];
         for (final pm in allMessages) {
@@ -1415,7 +1486,7 @@ if (restoringEntry) return conversation;
     Future<bool> Function(ContextOperation)? acceptCandidate,
     CompressionConfig? configOverride,
     int? carryBudgetTokens,
-    ({String providerKey, String modelId, ProviderConfig config})? nativeModel,
+    stream_ctrl.GenerationContext? activeGeneration,
   }) async {
     final conversation = _chatService.getConversation(conversationId);
     if (conversation == null) throw StateError('conversation_not_found');
@@ -1424,14 +1495,22 @@ if (restoringEntry) return conversation;
     final quoteMarker = AppLocalizations.of(
       _contextProvider,
     )!.selectionQuoteMarker;
-    final assistant = _contextProvider
-        .read<AssistantProvider>()
-        .resolveConversationAssistant(conversation.assistantId);
-    final chatModel = _messageGenerationService.getModelConfig(
-      settings,
-      assistant,
-      conversation: conversation,
-    );
+    // A running turn keeps its assistant and chat model across tool calls.
+    final Assistant? assistant = activeGeneration == null
+        ? _contextProvider
+              .read<AssistantProvider>()
+              .resolveConversationAssistant(conversation.assistantId)
+        : activeGeneration.assistant;
+    final chatModel = activeGeneration == null
+        ? _messageGenerationService.getModelConfig(
+            settings,
+            assistant,
+            conversation: conversation,
+          )
+        : (
+            providerKey: activeGeneration.providerKey,
+            modelId: activeGeneration.modelId,
+          );
     final preferences =
         configOverride ??
         await _chatService.compressionConfig(
@@ -1439,20 +1518,18 @@ if (restoringEntry) return conversation;
           settings.compressionDefaults,
         );
     if (options.native) {
-      // A tool loop owns its original connection even if the user selects
-      // another model while that turn is still running.
-      final provider = nativeModel?.providerKey ?? chatModel.providerKey;
-      final model = nativeModel?.modelId ?? chatModel.modelId;
+      final provider = chatModel.providerKey;
+      final model = chatModel.modelId;
       if (provider == null || model == null) throw StateError('no_model');
       final config =
-          nativeModel?.config ?? settings.getProviderConfig(provider);
+          activeGeneration?.config ?? settings.getProviderConfig(provider);
       final referenceTime = DateTime.now();
       Future<ContextAssemblyPreview> prepare(CompressionSelection selection) =>
           _messageGenerationService.previewContextAssembly(
             conversationId: conversationId,
             providerKey: provider,
             modelId: model,
-            assistantId: conversation.assistantId,
+            assistantId: assistant?.id,
             messagesOverride: selection.input,
             // Coverage is recorded from this selection, so never trim it again.
             applyMessageLimit: false,
@@ -1469,17 +1546,13 @@ if (restoringEntry) return conversation;
         carryBudgetTokens: carryBudgetTokens,
         prepareNative: (selection) async {
           final prepared = await prepare(selection);
-          final body = await buildOpenAIResponsesBody(
-            nativeResponsesConfig(config),
-            model,
-            RequestHistoryContext.identify(prepared.apiMessages),
+          return ChatApiService.prepareNativeCompactionBody(
+            config: config,
+            modelId: model,
+            messages: prepared.apiMessages,
             tools: [...prepared.tools, ...prepared.mcpTools],
+            imageContext: prepared.imageContext,
           );
-          return await prepared.imageContext?.project(
-                body,
-                preserveSources: true,
-              ) ??
-              body;
         },
         automatic: automatic,
         ownsContinuation: ownsContinuation,
@@ -1554,9 +1627,10 @@ if (restoringEntry) return conversation;
           ? ProviderKind.openai
           : ProviderConfig.classify(
               chatModel.providerKey!,
-              explicitType: settings
-                  .getProviderConfig(chatModel.providerKey!)
-                  .providerType,
+              explicitType:
+                  (activeGeneration?.config ??
+                          settings.getProviderConfig(chatModel.providerKey!))
+                      .providerType,
             ),
       model: '$provider / $modelId',
       quoteMarker: quoteMarker,
@@ -1581,11 +1655,18 @@ if (restoringEntry) return conversation;
                   promptTime: referenceTime,
                   conversationId: conversationId,
                   modelId: chatModel.modelId!,
-                  assistantId: conversation.assistantId,
+                  assistantId: assistant?.id,
                   messages: selection.input,
+                  includeInstructionInjections:
+                      preferences.includeInstructionInjections,
                 ),
       generate: (prompt, requestId, maxTokens, onUsage) =>
           ChatApiService.generateMessage(
+            attribution: UsageAttribution(
+              UsagePurpose.compression,
+              conversationId: conversationId,
+              assistantId: assistant?.id,
+            ),
             conversationId: conversationId,
             requestId: requestId,
             config: config,
@@ -1620,18 +1701,12 @@ if (restoringEntry) return conversation;
       }
       final user = snapshot.messages.where(isCompressionUserMessage).lastOrNull;
       if (user == null) throw StateError('no_messages');
-      final settings = _contextProvider.read<SettingsProvider>();
-      final config = await _chatService.compressionConfig(
-        id,
-        settings.compressionDefaults,
-      );
       final request = await buildCompressionRequest(
         id,
-        options: CompressContextOptions(
+        options: const CompressContextOptions(
           mode: CompressContextLimitMode.keepRecent,
-          keepUserMessages: config.keepRecentUserTurns < 1
-              ? 1
-              : config.keepRecentUserTurns,
+          keepUserMessages: 1,
+          regenerateExisting: true,
         ),
         beforeMessageId: user.id,
         ownsContinuation: true,
@@ -1693,7 +1768,6 @@ if (restoringEntry) return conversation;
     final planner = CompressionPlanner(
       request: request,
       materials: [],
-      previousSummary: '',
       background: background,
     );
     return _previewCompressionMaterials(
@@ -1871,6 +1945,11 @@ if (restoringEntry) return conversation;
 
     try {
       final title = (await ChatApiService.generateText(
+        attribution: UsageAttribution(
+          UsagePurpose.title,
+          conversationId: convo.id,
+          assistantId: convo.assistantId,
+        ),
         conversationId: convo.id,
         config: cfg,
         modelId: mdlId,
@@ -1965,39 +2044,13 @@ if (restoringEntry) return conversation;
 
     final cfg = settings.getProviderConfig(provKey);
 
-    // Get all messages and filter user messages
-    final msgs = await _chatService.loadMessages(convo.id);
-    final allUserMsgs = msgs
-        .where((m) => m.role == 'user' && m.content.trim().isNotEmpty)
-        .toList();
-
-    if (allUserMsgs.isEmpty) return;
-
-    // Get previous summary (empty string if first time)
     final previousSummary = (convo.summary ?? '').trim();
-
-    // Get only the recent user messages since last summarization
-    // Calculate how many user messages were in the last summarized state
-    final lastSummarizedMsgCount = (convo.lastSummarizedMessageCount < 0)
-        ? 0
-        : convo.lastSummarizedMessageCount;
-    final msgsAtLastSummary = msgs.take(lastSummarizedMsgCount).toList();
-    final userMsgsAtLastSummary = msgsAtLastSummary
-        .where((m) => m.role == 'user' && m.content.trim().isNotEmpty)
-        .length;
-
-    // Get new user messages since last summary
-    final newUserMsgs = allUserMsgs.skip(userMsgsAtLastSummary).toList();
-    if (newUserMsgs.isEmpty) return;
-
-    final recentMessages = newUserMsgs
-        .map((m) => m.content.trim())
-        .join('\n\n');
-
-    // Truncate if too long
-    final content = recentMessages.length > 2000
-        ? recentMessages.substring(0, 2000)
-        : recentMessages;
+    final content = await _chatService.generateSummarySource(
+      convo.id,
+      start: convo.lastSummarizedMessageCount.clamp(0, msgCount),
+      end: msgCount,
+    );
+    if (content.isEmpty) return;
 
     final prompt = settings.summaryPrompt
         .replaceAll('{previous_summary}', previousSummary)
@@ -2011,6 +2064,11 @@ if (restoringEntry) return conversation;
 
     try {
       final summary = (await ChatApiService.generateText(
+        attribution: UsageAttribution(
+          UsagePurpose.summary,
+          conversationId: convo.id,
+          assistantId: convo.assistantId,
+        ),
         conversationId: convo.id,
         config: cfg,
         modelId: mdlId,
@@ -2137,25 +2195,16 @@ if (restoringEntry) return conversation;
         _chatService.getConversation(conversationId) != null &&
         _chatService.getContextStartIndex(conversationId) == truncateIndex;
 
-    Future<List<ChatMessage>> loadSelectedMessages() async {
-      final loaded = await _chatService.loadMessages(conversationId);
-      // A background conversation must use its own selected versions, even
-      // when a different conversation is now displayed by the controller.
-      return _chatController.collapseVersions(
-        loaded,
-        selections: _chatService.getVersionSelections(conversationId),
-      );
-    }
+    Future<({String messageId, String content})?> loadSource() =>
+        ChatSuggestionService.loadSource(
+          _chatService,
+          conversationId,
+          truncateIndex: truncateIndex,
+        );
 
     try {
-      final msgs = await loadSelectedMessages();
-      if (!isCurrent()) return;
-      final content = ChatSuggestionService.buildContent(
-        msgs,
-        truncateIndex: truncateIndex,
-      );
-      if (content.isEmpty) return;
-      final sourceMessageId = msgs.last.id;
+      final source = await loadSource();
+      if (!isCurrent() || source == null) return;
       await _chatService.clearConversationSuggestions(conversationId);
       if (!isCurrent()) return;
       final suggestions = await _suggestionService.generate(
@@ -2163,25 +2212,15 @@ if (restoringEntry) return conversation;
         settings: settings,
         providerKey: provKey,
         modelId: mdlId,
-        messages: msgs,
-        truncateIndex: truncateIndex,
+        content: source.content,
         locale: locale,
         reasoning: reasoning,
       );
       // An empty array is a valid decision to offer no suggestions.
       if (suggestions.isEmpty || !isCurrent()) return;
 
-      final latestMessages = await loadSelectedMessages();
-      if (!isCurrent() ||
-          latestMessages.isEmpty ||
-          latestMessages.last.id != sourceMessageId ||
-          ChatSuggestionService.buildContent(
-                latestMessages,
-                truncateIndex: truncateIndex,
-              ) !=
-              content) {
-        return;
-      }
+      final latest = await loadSource();
+      if (!isCurrent() || latest != source) return;
 
       await _chatService.updateConversationSuggestions(
         conversationId,
@@ -2254,15 +2293,7 @@ Future<CompressionRequestPreview> _previewCompressionMaterials(
   String Function(int) quoteMarker,
 ) => Isolate.run(() {
   planner.materials.addAll(
-    buildCompressRequestContents(
-      messages.where((m) => !ContextOperation.isSummary(m)).toList(),
-      options,
-      quoteMarker: quoteMarker,
-    ),
+    buildCompressRequestContents(messages, options, quoteMarker: quoteMarker),
   );
-  planner.previousSummary = messages
-      .where(ContextOperation.isSummary)
-      .map((m) => m.content)
-      .join('\n\n');
   return planner.preview();
 });

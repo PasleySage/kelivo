@@ -13,6 +13,7 @@ import '../../core/providers/mcp_provider.dart';
 import '../../core/providers/workspace_provider.dart';
 import '../../core/providers/world_book_provider.dart';
 import '../../core/services/chat/chat_service.dart';
+import '../../core/services/chat/document_text_extractor.dart';
 import '../../core/services/scheduled_tasks_service.dart';
 import '../home/controllers/chat_actions.dart';
 import '../home/controllers/home_view_model.dart';
@@ -83,6 +84,13 @@ Future<Map<String, Object?>> runScheduledTask(
     cancellation.check();
     final server = mcp.getById(id);
     if (server == null || !server.enabled) continue;
+    if (server.followConversationWorkspace) {
+      await mcp.discoverWorkspaceTools((
+        serverId: id,
+        workspaceId: workspaceId,
+      ), refresh: true);
+      continue;
+    }
     await mcp.connect(id);
     cancellation.check();
     // connect() starts tool discovery without waiting for the cached snapshot.
@@ -149,7 +157,8 @@ Future<Map<String, Object?>> runScheduledTask(
   if (cancellation.cancelled) await cancellation.cancel();
   cancellation.check();
   if (!result.success) {
-    throw StateError(result.errorMessage ?? 'generation_failed');
+    final error = result.errorMessage ?? 'generation_failed';
+    throw AttachmentReadError.fromMessage(error) ?? StateError(error);
   }
   final repository = chat.chatRepositoryOrNull!;
   final runId = result.generationRunId;
