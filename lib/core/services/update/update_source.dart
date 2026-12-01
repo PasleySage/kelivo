@@ -71,6 +71,9 @@ class UpdateSource {
   UpdateSource(this.http);
   final UpdateHttp http;
 
+  /// KelivoMeow injectable manifest source (null keeps the official URL).
+  static Uri? manifestOverride;
+
   Future<Map<String, dynamic>> _json(Uri uri) async {
     final response = await http.request(uri);
     if (response.statusCode != 200) {
@@ -90,9 +93,13 @@ class UpdateSource {
     final json = kDebugMode && local.isNotEmpty
         ? jsonDecode(await File(local).readAsString()) as Map<String, dynamic>
         : await _json(
-            Uri.https('kelivo.psycheas.top', '/release.json', {
-              'kelivo': DateTime.now().millisecondsSinceEpoch.toString(),
-            }),
+            (manifestOverride ??
+                    Uri.https('kelivo.psycheas.top', '/release.json'))
+                .replace(
+                  queryParameters: {
+                    'kelivo': DateTime.now().millisecondsSinceEpoch.toString(),
+                  },
+                ),
           );
     final manifest = UpdateManifest.fromJson(json);
     if (UpdateManifest.compareVersions(manifest.version, currentVersion) <= 0) {

@@ -133,6 +133,7 @@ import 'core/services/browser/browser_workspace_resources.dart';
 import 'core/services/workspace/workspace_file_access.dart';
 import 'core/services/workspace/workspace_paths.dart';
 import 'core/services/conversation_tool_permissions.dart';
+import 'core/services/update/fork_update_config.dart';
 
 final RouteObserver<ModalRoute<dynamic>> routeObserver =
     RouteObserver<ModalRoute<dynamic>>();
@@ -242,6 +243,8 @@ Future<void> main(List<String> arguments) async {
     () async {
       try {
         WidgetsFlutterBinding.ensureInitialized();
+        // KelivoMeow: point in-app updates at the fork releases.
+        ForkUpdateConfig.apply();
         // Balance polling follows the badge's visibility after each frame.
         VisibilityDetectorController.instance.updateInterval = Duration.zero;
         await DesktopStartupService.prepareLaunch(arguments);

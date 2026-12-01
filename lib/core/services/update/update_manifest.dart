@@ -224,11 +224,21 @@ class UpdateManifest {
     };
   }
 
+  /// KelivoMeow injectable overrides (null keeps upstream official URLs).
+  static Uri Function(String version)? releasePageOverride;
+  static Uri? downloadPageOverride;
+  static List<Uri> Function(UpdateManifest manifest, UpdatePlatform platform)?
+  packageUrlsOverride;
+
   Uri get releasePage =>
+      releasePageOverride?.call(version) ??
       Uri.https('github.com', '/Chevey339/kelivo/releases/tag/v$version');
-  static final downloadPage = Uri.https('kelivo.psycheas.top', '/downloads');
+  static Uri get downloadPage =>
+      downloadPageOverride ?? Uri.https('kelivo.psycheas.top', '/downloads');
   static final appStore = Uri.https('apps.apple.com', '/app/id6752122930');
   List<Uri> packageUrls(UpdatePlatform platform) {
+    final overrideUrls = packageUrlsOverride;
+    if (overrideUrls != null) return overrideUrls(this, platform);
     final name = filename(platform);
     if (name == null) return const [];
     return [
